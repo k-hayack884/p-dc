@@ -5,6 +5,11 @@ const STORAGE_PREFIX = "bike-streetview:";
 const BACKUP_STORAGE_PREFIX = "bike-streetview-backup:";
 const EXPORT_SCHEMA = "bike-streetview-local-data";
 const EXPORT_VERSION = 1;
+/** 上書きせず、移行先の記録と合わせる項目（idを持つ記録の配列） */
+const MERGED_KEYS = [
+  `${STORAGE_PREFIX}ride-history`,
+  `${STORAGE_PREFIX}motion-trials`,
+];
 
 /**
  * 移行するルート。利用者が入力した内容だけを持ち、経路の点や標高は含めない
@@ -126,6 +131,28 @@ export function parseAppDataExport(jsonText: string): AppDataExport {
   };
 }
 
+/** 同じidの記録は読み込む側を使う。合わせられない内容なら読み込む側で上書きする */
+function mergeRecords(current: string | null, imported: string): string {
+  if (current === null) return imported;
+  try {
+    const currentRecords = JSON.parse(current) as unknown;
+    const importedRecords = JSON.parse(imported) as unknown;
+    if (!Array.isArray(currentRecords)) return imported;
+    if (!Array.isArray(importedRecords)) return current;
+    const importedIds = new Set(
+      importedRecords.map((record: { id?: unknown } | null) => record?.id)
+    );
+    return JSON.stringify([
+      ...currentRecords.filter(
+        (record: { id?: unknown } | null) => !importedIds.has(record?.id)
+      ),
+      ...importedRecords,
+    ]);
+  } catch {
+    return imported;
+  }
+}
+
 export function importAppData(
   storage: Storage,
   data: AppDataExport
@@ -148,7 +175,12 @@ export function importAppData(
       return;
     }
 
-    storage.setItem(key, value);
+    storage.setItem(
+      key,
+      MERGED_KEYS.includes(key)
+        ? mergeRecords(storage.getItem(key), value)
+        : value
+    );
     importedCount++;
   });
 

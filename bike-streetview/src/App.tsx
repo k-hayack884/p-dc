@@ -96,6 +96,10 @@ import {
   remapProgress,
 } from "./modules/routeRefresh";
 import { countRouteCompletions } from "./modules/routeCompletions";
+import { loadRides, RideRecorder } from "./modules/rideHistory";
+import type { Ride, RideInput } from "./modules/rideHistory";
+import { RideSummary } from "./RideSummary";
+import type { ResumableRide } from "./RideSummary";
 import {
   isGoalDistance,
   RideProgressRecorder,
@@ -684,6 +688,7 @@ export default function App() {
   const [deletedBuiltInRouteIds, setDeletedBuiltInRouteIds] = useState<
     BuiltInRouteId[]
   >(loadDeletedBuiltInRouteIds);
+  const [rides, setRides] = useState<Ride[]>(loadRides);
   const [routeTitles, setRouteTitles] =
     useState<Record<string, string>>(loadRouteTitles);
   const [routeDescriptions, setRouteDescriptions] = useState<
@@ -760,6 +765,7 @@ export default function App() {
 
   const distanceRef = useRef(0);
   const recorderRef = useRef<RideProgressRecorder | null>(null);
+  const rideRecorderRef = useRef<RideRecorder | null>(null);
   const controllerRef = useRef<StreetViewController | null>(null);
   const motionModeRef = useRef<StreetViewMotionMode>(loadMotionMode());
   const trialRecorderRef = useRef<MotionTrialRecorder | null>(null);
@@ -1059,10 +1065,19 @@ export default function App() {
       totalDistance(route)
     );
     recorderRef.current = recorder;
-    const saveWhenHidden = () => {
-      if (document.visibilityState === "hidden") recorder.flush();
+    const rideRecorder = new RideRecorder({
+      routeId: selectedRouteId,
+      routeName: route.name,
+      routeTotalM: totalDistance(route),
+    });
+    rideRecorderRef.current = rideRecorder;
+    const saveOnLeave = () => {
+      recorder.flush();
+      rideRecorder.flush();
     };
-    const saveOnLeave = () => recorder.flush();
+    const saveWhenHidden = () => {
+      if (document.visibilityState === "hidden") saveOnLeave();
+    };
     document.addEventListener("visibilitychange", saveWhenHidden);
     window.addEventListener("pagehide", saveOnLeave);
 
@@ -1093,7 +1108,15 @@ export default function App() {
       );
       const p: RoutePoint = getPointAtDistance(route, distanceRef.current);
       recorder.update(distanceRef.current, speed > 0, t);
-      wakeLock.update(distanceRef.current > previousDistance, t);
+      const advancedM = distanceRef.current - previousDistance;
+      wakeLock.update(advancedM > 0, t);
+      const input: RideInput =
+        sensor === keyboard
+          ? "keyboard"
+          : sensor === virtualRef.current
+            ? "virtual"
+            : "serial";
+      rideRecorder.update({ seconds: dt, advancedM, input }, Date.now());
       if (serialRef.current) setSerialStatus(serialRef.current.getStatus());
 
       const ctrl = controllerRef.current;
@@ -1102,7 +1125,7 @@ export default function App() {
       if (trialRecorder && ctrl && !trialPausedRef.current) {
         trialRecorder.update({
           seconds: dt,
-          advancedM: distanceRef.current - previousDistance,
+          advancedM,
           lagM: ctrl.lagMeters,
           stats: ctrl.motionStats,
         });
@@ -1127,8 +1150,9 @@ export default function App() {
       document.removeEventListener("visibilitychange", saveWhenHidden);
       window.removeEventListener("pagehide", saveOnLeave);
       // ループが最後に受け取った距離を保存する（ルート変更時はrefが先に0へ戻る）
-      recorder.flush();
+      saveOnLeave();
       recorderRef.current = null;
+      rideRecorderRef.current = null;
       keyboard.stop();
       keyboardRef.current = null;
       virtualRef.current?.stop();
@@ -1442,6 +1466,7 @@ export default function App() {
   const refreshLocalDataState = async () => {
     setCustomRoutes(await loadCustomRoutes());
     setDeletedBuiltInRouteIds(loadDeletedBuiltInRouteIds());
+    setRides(loadRides());
     setRouteTitles(loadRouteTitles());
     setRouteDescriptions(loadRouteDescriptions());
     setRoutePointLabels(loadRoutePointLabelOverrides());
@@ -1665,6 +1690,10 @@ export default function App() {
       return;
     }
     clearTrial();
+    // 最初の画面で、いま走った分まで表示できるようにする
+    recorderRef.current?.flush();
+    rideRecorderRef.current?.flush();
+    setRides(loadRides());
     if (
       route &&
       selectedRouteId &&
@@ -1787,6 +1816,34 @@ export default function App() {
     setResetConfirmationOpen(false);
   };
 
+  /** 途中まで走ったルートのうち、最後に走ったもの */
+  const findResumableRide = (): ResumableRide | null => {
+    for (const ride of rides) {
+      const customRoute = findCustomRoute(ride.routeId, customRoutes);
+      const builtInRoute = ROUTE_OPTIONS.find(
+        ({ id }) => id === ride.routeId && !deletedBuiltInRouteIds.includes(id)
+      );
+      if (!customRoute && !builtInRoute) continue;
+      const totalM = customRoute
+        ? totalDistance(customRoute.route)
+        : ride.routeTotalM;
+      const progressM = loadRouteProgress(ride.routeId);
+      if (progressM <= 0 || isGoalDistance(progressM, totalM)) continue;
+      return {
+        routeId: ride.routeId,
+        title:
+          routeTitles[ride.routeId] ??
+          customRoute?.route.name ??
+          builtInRoute?.title ??
+          ride.routeName,
+        lastRodeAt: ride.endedAt,
+        progressM,
+        totalM,
+      };
+    }
+    return null;
+  };
+
   if (!selectedRouteId && creatingRoute) {
     return (
       <RouteCreator
@@ -1813,6 +1870,11 @@ export default function App() {
               </button>
             </div>
           )}
+          <RideSummary
+            rides={rides}
+            resumable={findResumableRide()}
+            onResume={selectRoute}
+          />
           <button
             className="create-route-button"
             onClick={() => setCreatingRoute(true)}
@@ -1823,7 +1885,7 @@ export default function App() {
             <div>
               <strong>Mac / Windows データ移行</strong>
               <p>
-                作成したルートの地点、区間の設定、ルート名、進捗、完走履歴をJSONで引き継げます。経路は読み込み時に取得し直すため、移行先にもAPIキーが必要です。
+                作成したルートの地点、区間の設定、ルート名、進捗、完走履歴、走行の記録をJSONで引き継げます。経路は読み込み時に取得し直すため、移行先にもAPIキーが必要です。
               </p>
             </div>
             <div className="data-transfer-actions">

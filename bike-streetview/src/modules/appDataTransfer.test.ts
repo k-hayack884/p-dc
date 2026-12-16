@@ -105,6 +105,26 @@ describe("appDataTransfer", () => {
     );
   });
 
+  it("走行の記録は上書きせず、両方のPCの分を残す", () => {
+    const key = "bike-streetview:ride-history";
+    window.localStorage.setItem(
+      key,
+      JSON.stringify([{ id: "both", seconds: 1 }, { id: "here" }])
+    );
+    importAppData(window.localStorage, {
+      schema: "bike-streetview-local-data",
+      version: 1,
+      exportedAt: "2026-12-16T00:00:00.000Z",
+      items: { [key]: JSON.stringify([{ id: "both", seconds: 2 }, { id: "there" }]) },
+    });
+
+    expect(JSON.parse(window.localStorage.getItem(key) ?? "")).toEqual([
+      { id: "here" },
+      { id: "both", seconds: 2 },
+      { id: "there" },
+    ]);
+  });
+
   it("不正な移行JSONはエラーにする", () => {
     expect(() => parseAppDataExport('{"items":{}}')).toThrow(
       "Bike Street Viewの移行データではありません"

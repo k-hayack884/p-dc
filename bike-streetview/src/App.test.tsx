@@ -228,6 +228,53 @@ describe("Appのルート画面遷移", () => {
     });
   });
 
+  it("最後に走った途中のルートを「前回の続き」から再開できる", async () => {
+    const ride = (id: string, routeId: string, endedAt: string) => ({
+      id,
+      routeId,
+      routeName: "テストルート",
+      input: "serial",
+      startedAt: endedAt,
+      endedAt,
+      seconds: 1500,
+      distanceM: 40,
+      routeTotalM: 100,
+    });
+    const today = new Date();
+    window.localStorage.setItem(
+      "bike-streetview:ride-history",
+      JSON.stringify([
+        ride("a", "osaka-kyoto", new Date(today.getTime() - 1).toISOString()),
+        // 削除済みのルートは、新しくても選ばない
+        ride("b", "custom-deleted", today.toISOString()),
+      ])
+    );
+    saveRouteProgress("osaka-kyoto", 40);
+    saveRouteProgress("custom-deleted", 40);
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(<App />);
+    });
+
+    expect(container.querySelector(".week-ride-panel")?.textContent).toContain(
+      "50分"
+    );
+    const resumeButton = findButtonByText(container, "前回の続き");
+    expect(resumeButton?.textContent).toContain("大阪・淀川");
+
+    await act(async () => {
+      resumeButton?.click();
+      await Promise.resolve();
+    });
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("距離 0.04 km / 0.10 km");
+    });
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
   it("走行画面に現在位置ミニマップを表示する", async () => {
     const root = createRoot(container);
 

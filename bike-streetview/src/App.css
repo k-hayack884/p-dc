@@ -40,6 +40,88 @@
   font-size: clamp(28px, 5vw, 44px);
 }
 
+.ride-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+  margin-bottom: 16px;
+}
+
+.resume-ride-button,
+.week-ride-panel {
+  flex: 1 1 260px;
+  display: grid;
+  align-content: center;
+  gap: 6px;
+  padding: 18px 20px;
+  border: 1px solid rgba(147, 197, 253, 0.32);
+  border-radius: 16px;
+  color: #fff;
+  text-align: left;
+  background: rgba(15, 23, 42, 0.72);
+}
+
+.resume-ride-button {
+  border-color: #60a5fa;
+  background: #2563eb;
+  cursor: pointer;
+}
+
+.resume-ride-button:hover {
+  background: #1d4ed8;
+}
+
+.ride-summary small,
+.ride-summary span {
+  font-size: 13px;
+}
+
+.resume-ride-button small,
+.resume-ride-button span {
+  color: #dbeafe;
+}
+
+.week-ride-panel small,
+.week-ride-panel span {
+  color: #b8c4d1;
+}
+
+.resume-ride-button strong {
+  font-size: 20px;
+}
+
+.week-ride-panel strong {
+  font-size: 28px;
+}
+
+.ride-history {
+  flex: 1 1 100%;
+  font-size: 13px;
+}
+
+.ride-history summary {
+  cursor: pointer;
+}
+
+.ride-history table {
+  width: 100%;
+  margin-top: 8px;
+  border-collapse: collapse;
+}
+
+.ride-history th,
+.ride-history td {
+  padding: 6px 8px;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.28);
+  text-align: left;
+}
+
+.ride-history p {
+  margin-top: 8px;
+  color: #b8c4d1;
+  font-size: 12px;
+}
+
 .create-route-button {
   width: 100%;
   margin-bottom: 16px;
