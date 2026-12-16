@@ -13,7 +13,12 @@ import { totalDistance } from "./modules/routeLoader";
 import { getPointAtDistance } from "./modules/routeSampler";
 import { gradeFactor } from "./modules/grade";
 import { KeyboardSensor } from "./modules/sensorKeyboard";
-import { SerialSensor } from "./modules/sensorSerial";
+import { ScreenWakeLock } from "./modules/screenWakeLock";
+import {
+  isPortSelectionCancelled,
+  SerialSensor,
+} from "./modules/sensorSerial";
+import type { SerialSensorStatus } from "./modules/sensorSerial";
 import { VirtualEsp32Sensor } from "./modules/sensorVirtualEsp32";
 import {
   loadMapsApi,
@@ -141,6 +146,29 @@ type Hud = {
 };
 
 type SensorMode = "keyboard" | "virtual" | "serial";
+
+const SERIAL_STATUS_LABELS: Record<SerialSensorStatus, string> = {
+  waiting: "起動待ち",
+  pedaling: "受信中",
+  stopped: "受信中（ペダル停止）",
+  lost: "通信途絶",
+  disconnected: "切断",
+};
+
+/** 対処が必要な状態だけ、案内と再接続ボタンを出す */
+const SERIAL_TROUBLES: Partial<
+  Record<SerialSensorStatus, { title: string; advice: string }>
+> = {
+  lost: {
+    title: "ESP32からデータが届いていません",
+    advice:
+      "接続は残っています。数秒待っても戻らなければ、再接続を押してください。",
+  },
+  disconnected: {
+    title: "ESP32との接続が切れました",
+    advice: "USBケーブルを確認してから、再接続を押してください。",
+  },
+};
 
 type BuiltInRouteId =
   | "osaka-kyoto"
@@ -704,6 +732,10 @@ export default function App() {
   const [trialResult, setTrialResult] = useState<MotionTrialMeasurement | null>(
     null
   );
+  const [serialStatus, setSerialStatus] =
+    useState<SerialSensorStatus>("disconnected");
+  const [serialConnecting, setSerialConnecting] = useState(false);
+  const [serialError, setSerialError] = useState<string | null>(null);
   const [virtualTargetRpm, setVirtualTargetRpm] = useState(0);
   const [virtualConnected, setVirtualConnected] = useState(true);
   const [resetConfirmationOpen, setResetConfirmationOpen] = useState(false);
@@ -1042,6 +1074,7 @@ export default function App() {
     keyboardRef.current = keyboard;
     sensorRef.current = keyboard;
 
+    const wakeLock = new ScreenWakeLock();
     let rafId = 0;
     let lastT = performance.now();
     const loop = (t: number) => {
@@ -1060,6 +1093,8 @@ export default function App() {
       );
       const p: RoutePoint = getPointAtDistance(route, distanceRef.current);
       recorder.update(distanceRef.current, speed > 0, t);
+      wakeLock.update(distanceRef.current > previousDistance, t);
+      if (serialRef.current) setSerialStatus(serialRef.current.getStatus());
 
       const ctrl = controllerRef.current;
       ctrl?.setTarget(distanceRef.current);
@@ -1088,6 +1123,7 @@ export default function App() {
 
     return () => {
       cancelAnimationFrame(rafId);
+      wakeLock.destroy();
       document.removeEventListener("visibilitychange", saveWhenHidden);
       window.removeEventListener("pagehide", saveOnLeave);
       // ループが最後に受け取った距離を保存する（ルート変更時はrefが先に0へ戻る）
@@ -1166,15 +1202,34 @@ export default function App() {
   }, []);
 
   const connectSerial = async () => {
+    if (serialConnecting) return;
+    const ride = keyboardRef.current;
+    const existing = serialRef.current;
+    const serial = existing ?? new SerialSensor();
+    setSerialConnecting(true);
+    setSerialError(null);
     try {
-      const serial = new SerialSensor();
-      await serial.start();
+      await (existing ? serial.reconnect() : serial.start());
+      // 接続を待つ間にルートを離れたり、別の入力へ切り替えたりした場合
+      if (keyboardRef.current !== ride || serialRef.current !== existing) {
+        void serial.stop();
+        return;
+      }
       virtualRef.current?.stop();
       serialRef.current = serial;
       sensorRef.current = serial;
+      setSerialStatus(serial.getStatus());
       setSensorMode("serial");
     } catch (e) {
-      alert((e as Error).message);
+      if (
+        keyboardRef.current === ride &&
+        serialRef.current === existing &&
+        !isPortSelectionCancelled(e)
+      ) {
+        setSerialError((e as Error).message);
+      }
+    } finally {
+      setSerialConnecting(false);
     }
   };
 
@@ -1182,6 +1237,7 @@ export default function App() {
     virtualRef.current?.stop();
     serialRef.current?.stop();
     serialRef.current = null;
+    setSerialError(null);
     sensorRef.current = keyboardRef.current;
     setSensorMode("keyboard");
   };
@@ -1189,6 +1245,7 @@ export default function App() {
   const useVirtualEsp32 = () => {
     serialRef.current?.stop();
     serialRef.current = null;
+    setSerialError(null);
     const virtual = new VirtualEsp32Sensor();
     virtual.start();
     virtual.setTargetRpm(60);
@@ -1638,6 +1695,7 @@ export default function App() {
     setRouteType("");
     setSelectedRouteId(null);
     setSensorMode("keyboard");
+    setSerialError(null);
     setVirtualTargetRpm(0);
     setVirtualConnected(true);
     setResetConfirmationOpen(false);
@@ -1918,6 +1976,8 @@ export default function App() {
 
   const routeDistanceM = totalDistance(route);
   const isGoalReached = isGoalDistance(hud.distanceM, routeDistanceM);
+  const serialTrouble =
+    sensorMode === "serial" ? SERIAL_TROUBLES[serialStatus] : undefined;
   const displaySpeedKmh = isGoalReached ? 0 : hud.speedKmh;
 
   return (
@@ -1980,7 +2040,7 @@ export default function App() {
             ? "キーボード"
             : sensorMode === "virtual"
               ? `仮想ESP32 ${virtualConnected ? "接続中" : "通信途絶"}`
-              : "ESP32"}
+              : `ESP32 ${SERIAL_STATUS_LABELS[serialStatus]}`}
         </div>
         {mapsError && <div className="hud-row hud-error">{mapsError}</div>}
         {API_KEY && !mapsReady && !mapsError && (
@@ -2019,6 +2079,28 @@ export default function App() {
               onClick={() => setResetConfirmationOpen(true)}
             >
               もう一度走る
+            </button>
+          </div>
+        </div>
+      )}
+
+      {(serialTrouble || serialError) && (
+        <div className="serial-trouble-panel" role="alert">
+          <strong>{serialTrouble?.title ?? "ESP32に接続できません"}</strong>
+          <p>{serialError ?? serialTrouble?.advice}</p>
+          <div>
+            <button disabled={serialConnecting} onClick={connectSerial}>
+              {serialConnecting ? "接続中…" : "再接続"}
+            </button>
+            <button
+              className="secondary-button"
+              onClick={
+                sensorMode === "serial"
+                  ? useKeyboardSensor
+                  : () => setSerialError(null)
+              }
+            >
+              {sensorMode === "serial" ? "キーボードで続ける" : "閉じる"}
             </button>
           </div>
         </div>
@@ -2099,7 +2181,9 @@ export default function App() {
           <button onClick={useVirtualEsp32}>テスト</button>
         )}
         {SerialSensor.isSupported() && sensorMode !== "serial" && (
-          <button onClick={connectSerial}>スタート</button>
+          <button disabled={serialConnecting} onClick={connectSerial}>
+            {serialConnecting ? "接続中…" : "スタート"}
+          </button>
         )}
         <button className="secondary-button" onClick={returnToRouteSelection}>
           ルート変更

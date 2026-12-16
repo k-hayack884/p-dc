@@ -3,10 +3,13 @@ interface SerialPort {
   readable: ReadableStream<Uint8Array> | null;
   open(options: { baudRate: number }): Promise<void>;
   close(): Promise<void>;
+  getInfo(): { usbVendorId?: number; usbProductId?: number };
 }
 
 interface Serial {
   requestPort(): Promise<SerialPort>;
+  /** 許可済みで、いま接続されているポート */
+  getPorts(): Promise<SerialPort[]>;
 }
 
 interface Navigator {
