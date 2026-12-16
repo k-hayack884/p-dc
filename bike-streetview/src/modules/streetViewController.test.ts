@@ -4,6 +4,7 @@ import {
   isNearTurn,
   projectOntoRoute,
 } from "./streetViewController";
+import { buildRouteFromCoordinates } from "./routeGeometry";
 import type { Route, RoutePoint } from "../types";
 
 const METERS_PER_DEGREE_LAT = 111_320;
@@ -58,6 +59,8 @@ type GraphNode = {
   imageDate?: string;
   /** 場所の説明文（駅構内などを再現する） */
   description?: string;
+  /** 撮影車の進行方向 */
+  captureHeading?: number;
 };
 
 type PanoGraph = Record<string, GraphNode>;
@@ -98,6 +101,7 @@ function setupMockMaps(graph: PanoGraph) {
             links: node.links,
             copyright: node.copyright ?? "© Google",
             imageDate: node.imageDate,
+            tiles: { centerHeading: node.captureHeading },
           },
         };
       }
@@ -1191,6 +1195,240 @@ describe("StreetViewController（リンク追従・ハイブリッド方式）",
     });
     expect(mocks.setPano).not.toHaveBeenCalledWith("r3");
   });
+  describe("広い道へ曲がる交差点（中之島通 → 御堂筋の実際の配置）", () => {
+    /** 曲がり角を(0,0)として、東へ走り、南へ曲がり、最後に東へ曲がって終わる */
+    const corner = [
+      [-60, 0],
+      [0, 0],
+      [-3, -34.5],
+      [15.5, -36.7],
+    ].map(([x, y]) => ({ ...toLatLng(x, y), elevation: 0 }));
+    const graph: PanoGraph = {
+      west: {
+        x: -18.6, y: -0.5, imageDate: "2026-11", captureHeading: 115,
+        links: [{ pano: "entry", heading: 90 }],
+      },
+      entry: {
+        x: -10, y: -1.2, imageDate: "2024-08", captureHeading: 270,
+        links: [
+          { pano: "west", heading: 270 },
+          { pano: "center", heading: 117 },
+        ],
+      },
+      center: {
+        x: -8.4, y: -4, imageDate: "2026-08", captureHeading: 187,
+        links: [
+          { pano: "south1", heading: 184 },
+          { pano: "entry", heading: 297 },
+        ],
+      },
+      south1: {
+        x: -9.3, y: -13.3, imageDate: "2026-08", captureHeading: 185,
+        links: [
+          { pano: "center", heading: 4 },
+          { pano: "south2", heading: 184 },
+        ],
+      },
+      south2: {
+        x: -9.9, y: -22.4, imageDate: "2026-08", captureHeading: 184,
+        links: [
+          { pano: "south1", heading: 4 },
+          { pano: "south3", heading: 184 },
+        ],
+      },
+      south3: {
+        x: -10.5, y: -31.6, imageDate: "2026-08", captureHeading: 184,
+        links: [
+          { pano: "south2", heading: 4 },
+          { pano: "goal", heading: 104 },
+        ],
+      },
+      goal: {
+        x: 16.1, y: -37.3, imageDate: "2026-06", captureHeading: 185,
+        links: [{ pano: "south3", heading: 284 }],
+      },
+    };
+
+    it("撮影時期と車線が変わっても交差点を曲がり、終点の画像まで進む", async () => {
+      const route = buildRouteFromCoordinates("corner", corner);
+      const total = route.points[route.points.length - 1].distance;
+      const mocks = setupMockMaps(graph);
+      // 位置検索: 半径内で最も近いパノラマを返す
+      mocks.locationGetPanorama.mockImplementation(
+        async (request: {
+          location: { lat: number; lng: number };
+          radius: number;
+        }) => {
+          const origin = toLatLng(0, 0);
+          const scale = Math.cos((BASE_LAT * Math.PI) / 180);
+          const x =
+            (request.location.lng - origin.lng) * METERS_PER_DEGREE_LAT * scale;
+          const y = (request.location.lat - origin.lat) * METERS_PER_DEGREE_LAT;
+          const [nearest] = Object.entries(graph)
+            .map(([pano, node]) => ({
+              pano,
+              node,
+              d: Math.hypot(node.x - x, node.y - y),
+            }))
+            .filter(({ d }) => d <= request.radius)
+            .sort((a, b) => a.d - b.d);
+          if (!nearest) throw new Error("ZERO_RESULTS");
+          const { pano, node } = nearest;
+          return {
+            data: {
+              location: { pano, latLng: latLngFns(node.x, node.y) },
+              links: node.links,
+              copyright: "© Google",
+              imageDate: node.imageDate,
+              tiles: { centerHeading: node.captureHeading },
+            },
+          };
+        }
+      );
+
+      const controller = new StreetViewController(
+        document.createElement("div"),
+        route,
+        41
+      );
+      await controller.ready;
+      for (let distance = 41; distance <= total + 3; distance += 1) {
+        controller.setTarget(distance);
+        await new Promise((resolve) => setTimeout(resolve, 60));
+      }
+
+      const shown = controller.diagnostics
+        .filter((entry) => ["link", "bridge", "resync"].includes(entry.kind))
+        .map((entry) => entry.pano);
+      expect(shown.slice(-5)).toEqual([
+        "center",
+        "south1",
+        "south2",
+        "south3",
+        "goal",
+      ]);
+    }, 15000);
+
+    it("直線では撮影の向きが合っていても8mを超えて離れたリンクを辿らない", async () => {
+      const mocks = setupMockMaps({
+        n0: { x: 4, y: 0, links: [{ pano: "side", heading: 20 }] },
+        side: { x: 8.5, y: 12, captureHeading: 0, links: [] },
+      });
+      mocks.locationGetPanorama.mockResolvedValue({
+        data: { location: { latLng: latLngFns(4, 0) } },
+      });
+      const controller = new StreetViewController(
+        document.createElement("div"),
+        makeRoute([0, 0, 0, 0]),
+        0
+      );
+      await controller.ready;
+      controller.setTarget(12);
+      await vi.waitFor(() => {
+        expect(controller.diagnostics).toContainEqual(
+          expect.objectContaining({
+            kind: "stop",
+            rejected: [{ pano: "side", reason: "offRoute" }],
+          })
+        );
+      });
+      expect(mocks.setPano).not.toHaveBeenCalled();
+    });
+
+    describe("歩道の列にだけリンクがつながる交差点（大江橋の実際の配置）", () => {
+      const oebashi: PanoGraph = {
+        before: {
+          x: 3, y: -6.4, imageDate: "2020-11", captureHeading: 225,
+          links: [{ pano: "walk1", heading: 48 }],
+        },
+        walk1: {
+          x: 14.1, y: 5.9, imageDate: "2026-06", captureHeading: 87,
+          links: [{ pano: "walk2", heading: 91 }],
+        },
+        walk2: {
+          x: 24.9, y: 6.1, imageDate: "2026-06", captureHeading: 89,
+          links: [{ pano: "walk1", heading: 271 }],
+        },
+        road1: {
+          x: 18.3, y: 1, imageDate: "2026-11", captureHeading: 84,
+          links: [{ pano: "road2", heading: 90 }],
+        },
+        road2: {
+          x: 28, y: 1.3, imageDate: "2026-11", captureHeading: 91,
+          links: [{ pano: "road1", heading: 270 }],
+        },
+      };
+      const ride = async (nearby: string) => {
+        const mocks = setupMockMaps(oebashi);
+        const found = (pano: string) => ({
+          data: {
+            location: { pano, latLng: latLngFns(oebashi[pano].x, oebashi[pano].y) },
+            links: oebashi[pano].links,
+            copyright: "© Google",
+            imageDate: oebashi[pano].imageDate,
+          },
+        });
+        mocks.locationGetPanorama.mockImplementation(
+          async (request: { radius: number }) =>
+            found(request.radius === 15 ? nearby : "before")
+        );
+        const controller = new StreetViewController(
+          document.createElement("div"),
+          buildRouteFromCoordinates("oebashi", [
+            toLatLng(2.1, -44.4),
+            toLatLng(0, 0),
+            toLatLng(8.2, -1.1),
+            toLatLng(105.6, -1.1),
+          ]),
+          38
+        );
+        await controller.ready;
+        controller.setTarget(46);
+        await vi.waitFor(() => expect(mocks.setPano).toHaveBeenCalled());
+        return mocks.setPano.mock.calls[0][0];
+      };
+
+      it("ルートの近くに車道の画像があれば、歩道ではなく車道へ移る", async () => {
+        expect(await ride("road1")).toBe("road1");
+      });
+
+      it("近くに別の画像がなければ、離れた列でもそのまま進む", async () => {
+        expect(await ride("walk1")).toBe("walk1");
+      });
+    });
+
+    it("曲がった直後に、逆向きに撮影された離れた列（対向車線）へ入らない", async () => {
+      const mocks = setupMockMaps({
+        n0: { x: 2, y: 45, links: [{ pano: "oncoming", heading: 100 }] },
+        // ルート（東向き）の右へ7m、西向きに撮影された列
+        oncoming: { x: 14, y: 43, captureHeading: 270, links: [] },
+      });
+      mocks.locationGetPanorama.mockResolvedValue({
+        data: { location: { latLng: latLngFns(2, 45) } },
+      });
+      const controller = new StreetViewController(
+        document.createElement("div"),
+        buildRouteFromCoordinates("right-turn", [
+          { ...toLatLng(0, 0), elevation: 0 },
+          { ...toLatLng(0, 50), elevation: 0 },
+          { ...toLatLng(100, 50), elevation: 0 },
+        ]),
+        45
+      );
+      await controller.ready;
+      controller.setTarget(62);
+      await vi.waitFor(() => {
+        expect(controller.diagnostics).toContainEqual(
+          expect.objectContaining({
+            kind: "stop",
+            rejected: [{ pano: "oncoming", reason: "offRoute" }],
+          })
+        );
+      });
+      expect(mocks.setPano).not.toHaveBeenCalled();
+    });
+  });
+
   describe("パノラマ列（事前作り込み）での走行", () => {
     /** 北へ10m間隔のパノラマ列と、対応するグラフ */
     function chainFixture(count: number, searchAt: number[] = []) {

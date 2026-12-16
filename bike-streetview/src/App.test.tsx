@@ -33,6 +33,7 @@ vi.mock("./modules/customRoutes", () => ({
     customRoutesStore.routes = [customRoute, ...customRoutesStore.routes];
     return customRoute;
   }),
+  putCustomRoute: vi.fn(),
   deleteCustomRoute: vi.fn(async (routeId: string) => {
     customRoutesStore.routes = customRoutesStore.routes.filter(
       (route) => route.id !== routeId

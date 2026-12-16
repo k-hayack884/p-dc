@@ -40,6 +40,27 @@ const LINK_MAX_HEADING_DELTA_DEGREES = 60;
  * 1歩ごとの変化（MAX_LATERAL_SHIFT_METERS）だけでなく絶対値でも厳しめに切る
  */
 const STEP_OFF_ROUTE_METERS = 8;
+/**
+ * 曲がり角の前後だけに使う、ルートからの許容ずれ [m]。
+ * 広い道へ曲がると撮影車の車線がルート線から8mを少し超えることがある（御堂筋で約8.2m）。
+ * 並走する側道・高架へ入らないよう、撮影の向きがルートと合う場合に限る
+ */
+const TURN_STEP_OFF_ROUTE_METERS = 12;
+/** 曲がり角で許容ずれを広げるときの、撮影の向きとルート方位の許容差 [deg] */
+const TURN_LANE_CAPTURE_MAX_DELTA_DEGREES = 45;
+/** 曲がり角で進行方向のリンクがないとき、追加で試す先読み距離 [m] */
+const TURN_LOOKAHEAD_METERS = [20, 30];
+/**
+ * 曲がり角のリンク先がルートからこれ以上離れていたら、ルートの近くに別の画像がないか探す [m]。
+ * 交差点では歩道・側道の列にだけリンクがつながっていることがある（大江橋で約7m左の歩道）
+ */
+const SIDE_LANE_OFFSET_METERS = 5;
+/** 乗り換えるには、リンク先よりこれ以上ルートに近いこと [m] */
+const SIDE_LANE_MIN_GAIN_METERS = 3;
+/** ルートの近くの画像を探す半径と、リンク先との前後差の上限 [m] */
+const SIDE_LANE_SEARCH_RADIUS_METERS = 15;
+/** 終点までこの距離以内のパノラマには「先へ進めるリンク」を求めない [m] */
+const ROUTE_END_MARGIN_METERS = 25;
 /** 再同期先パノラマのルートからの許容ずれ [m] */
 const RESYNC_OFF_ROUTE_METERS = 12;
 /** 移動前の旋回を行う視線と進行方向の角度差 [deg] */
@@ -458,6 +479,14 @@ export function loadMapsApi(apiKey: string): Promise<typeof google> {
  * ルートから20m超ずれる・前進しないパノラマは表示前に棄却する。
  * setPano / setPosition は追加課金なし（課金はインスタンス化時のみ）。
  */
+/** 曲がり角の手前または直後にいるか（isNearTurnは手前だけを見る） */
+export function isAroundTurn(route: Route, distanceM: number): boolean {
+  return (
+    isNearTurn(route, distanceM) ||
+    isNearTurn(route, Math.max(distanceM - TURN_SCAN_AHEAD_METERS, 0))
+  );
+}
+
 export class StreetViewController {
   private route: Route;
   private panorama: google.maps.StreetViewPanorama;
@@ -919,7 +948,7 @@ export class StreetViewController {
       metadata.position,
       from.distanceM
     );
-    if (projection.offsetM > STEP_OFF_ROUTE_METERS) {
+    if (projection.offsetM > this.maxStepOffset(metadata, projection)) {
       return { ok: false, reason: "offRoute" };
     }
     // 5. 並走する別の撮影列（反対車線・高架/高架下）へ横に乗り移らない。
@@ -946,6 +975,36 @@ export class StreetViewController {
     if (!outdoor) return { ok: false, reason: "indoor" };
 
     return { ok: true, metadata, projection };
+  }
+
+  /** ルートからの許容ずれ。撮影の向きがルートと合うかどうかで変える */
+  private maxStepOffset(
+    metadata: PanoMetadata,
+    projection: RouteProjection
+  ): number {
+    if (metadata.captureHeading === undefined) return STEP_OFF_ROUTE_METERS;
+    const routeHeading = getPointAtDistance(
+      this.route,
+      projection.distanceM
+    ).heading;
+    // 逆向きに撮影された離れた列は対向車線。一度入ると長く走り続けるため、早めに切る
+    if (!isCapturedAlong(metadata.captureHeading, routeHeading)) {
+      return MAX_LATERAL_SHIFT_METERS;
+    }
+    return isAroundTurn(this.route, projection.distanceM) &&
+      headingDelta(metadata.captureHeading, routeHeading) <=
+        TURN_LANE_CAPTURE_MAX_DELTA_DEGREES
+      ? TURN_STEP_OFF_ROUTE_METERS
+      : STEP_OFF_ROUTE_METERS;
+  }
+
+  /**
+   * 進行方向を決める先読み距離の候補。交差点の中では近くの点を見ると
+   * 曲がった先のリンクが方向違いになるため、曲がり角の前後では遠くの点も試す
+   */
+  private lookaheadsAt(distanceM: number, baseM: number): number[] {
+    if (!isAroundTurn(this.route, distanceM)) return [baseM];
+    return [baseM, ...TURN_LOOKAHEAD_METERS.filter((m) => m > baseM)];
   }
 
   /** リンクを進行方向に近い順に並べ、許容角度内の上位候補を返す */
@@ -1015,7 +1074,7 @@ export class StreetViewController {
     let candidate: {
       pano: string;
       metadata: PanoMetadata;
-      kind: "link" | "bridge";
+      kind: "link" | "bridge" | "resync";
       rejected: Array<{ pano: string; reason: StepRejectReason }>;
     } | null = null;
     const fineMode =
@@ -1033,31 +1092,44 @@ export class StreetViewController {
         Math.max(gap, LINK_LOOKAHEAD_MIN_METERS),
         LINK_LOOKAHEAD_MAX_METERS
       );
-      const desiredHeading = this.headingToRouteAhead(
+      let desiredHeading = this.headingToRouteAhead(
         current.position,
         current.distanceM,
         lookahead
       );
 
-      const rejected: Array<{ pano: string; reason: StepRejectReason }> = [];
+      let rejected: Array<{ pano: string; reason: StepRejectReason }> = [];
       const accepted: Array<{
         pano: string;
         metadata: PanoMetadata;
         projection: RouteProjection;
       }> = [];
-      for (const link of this.rankLinks(links, desiredHeading)) {
-        const result = await this.evaluateLink(
-          link,
-          current,
-          desiredHeading,
-          fineMode,
-          false
+      for (const lookaheadM of this.lookaheadsAt(current.distanceM, lookahead)) {
+        const heading = this.headingToRouteAhead(
+          current.position,
+          current.distanceM,
+          lookaheadM
         );
-        if (generation !== this.generation) return false;
-        if (result.ok) {
-          accepted.push({ pano: link.pano, ...result });
-        } else {
-          rejected.push({ pano: link.pano, reason: result.reason });
+        const tried: typeof rejected = [];
+        for (const link of this.rankLinks(links, heading)) {
+          const result = await this.evaluateLink(
+            link,
+            current,
+            heading,
+            fineMode,
+            false
+          );
+          if (generation !== this.generation) return false;
+          if (result.ok) {
+            accepted.push({ pano: link.pano, ...result });
+          } else {
+            tried.push({ pano: link.pano, reason: result.reason });
+          }
+        }
+        if (tried.length > 0) rejected = tried;
+        if (accepted.length > 0) {
+          desiredHeading = heading;
+          break;
         }
       }
 
@@ -1070,7 +1142,21 @@ export class StreetViewController {
           ? 1
           : 0);
       let chosen = [...accepted].sort((a, b) => rank(b) - rank(a))[0];
-      let kind: "link" | "bridge" = "link";
+      let kind: "link" | "bridge" | "resync" = "link";
+
+      if (chosen && index === 0) {
+        const closer = await this.findCloserLane(
+          chosen,
+          current.distanceM,
+          generation
+        );
+        if (generation !== this.generation) return false;
+        if (closer) {
+          rejected.push({ pano: chosen.pano, reason: "lateral" });
+          chosen = closer;
+          kind = "resync";
+        }
+      }
 
       if (!chosen && index === 0) {
         const bridge = await this.findBridgeStep(
@@ -1100,7 +1186,7 @@ export class StreetViewController {
       };
       links = chosen.metadata.links;
 
-      if (fineMode || kind === "bridge") break; // 1枚ずつ表示する
+      if (fineMode || kind !== "link") break; // 1枚ずつ表示する
       if (current.distanceM >= this.targetDistance) break;
       if (current.distanceM - startDistance >= COARSE_HOP_MAX_METERS) break;
       if (isNearTurn(this.route, current.distanceM)) break; // 曲がり角に差し掛かったら一旦表示
@@ -1184,26 +1270,83 @@ export class StreetViewController {
       distanceM: projection.distanceM,
       sideM: projection.sideM,
     };
-    const desiredHeading = this.headingToRouteAhead(
-      position,
-      projection.distanceM,
-      LINK_LOOKAHEAD_MIN_METERS
-    );
     const validLinks = links.filter(
       (link): link is google.maps.StreetViewLink => link !== null
     );
-    for (const link of this.rankLinks(validLinks, desiredHeading)) {
-      const result = await this.evaluateLink(
-        link,
-        from,
-        desiredHeading,
-        true,
-        false
+    for (const lookaheadM of this.lookaheadsAt(
+      projection.distanceM,
+      LINK_LOOKAHEAD_MIN_METERS
+    )) {
+      const desiredHeading = this.headingToRouteAhead(
+        position,
+        projection.distanceM,
+        lookaheadM
       );
-      if (generation !== this.generation) return false;
-      if (result.ok) return true;
+      for (const link of this.rankLinks(validLinks, desiredHeading)) {
+        const result = await this.evaluateLink(
+          link,
+          from,
+          desiredHeading,
+          true,
+          false
+        );
+        if (generation !== this.generation) return false;
+        if (result.ok) return true;
+      }
     }
     return false;
+  }
+
+  /**
+   * 曲がり角のリンク先が歩道・側道の列らしいとき、同じ場所の車道の画像を探す（無課金）。
+   * ルートに明らかに近く、撮影の向きが合い、その先へ進める場合だけ返す。
+   */
+  private async findCloserLane(
+    link: { pano: string; projection: RouteProjection },
+    fromDistanceM: number,
+    generation: number
+  ): Promise<{
+    pano: string;
+    metadata: PanoMetadata;
+    projection: RouteProjection;
+  } | null> {
+    const { distanceM, offsetM } = link.projection;
+    if (offsetM < SIDE_LANE_OFFSET_METERS) return null;
+    if (!isAroundTurn(this.route, fromDistanceM)) return null;
+
+    const data = await this.searchPanorama(
+      getPointAtDistance(this.route, distanceM),
+      SIDE_LANE_SEARCH_RADIUS_METERS
+    );
+    const pano = data?.location?.pano;
+    if (generation !== this.generation || !pano || pano === link.pano) return null;
+    const metadata = await this.getPanoMetadata(pano);
+    if (generation !== this.generation || !metadata) return null;
+
+    const projection = projectOntoRoute(this.route, metadata.position, distanceM);
+    const routeHeading = getPointAtDistance(
+      this.route,
+      projection.distanceM
+    ).heading;
+    if (
+      !isOfficialPano(pano, metadata.copyright) ||
+      hasIndoorDescription(metadata.description) ||
+      projection.offsetM > offsetM - SIDE_LANE_MIN_GAIN_METERS ||
+      projection.distanceM < fromDistanceM + MIN_FORWARD_PROGRESS_METERS ||
+      Math.abs(projection.distanceM - distanceM) > SIDE_LANE_SEARCH_RADIUS_METERS ||
+      metadata.captureHeading === undefined ||
+      headingDelta(metadata.captureHeading, routeHeading) >
+        TURN_LANE_CAPTURE_MAX_DELTA_DEGREES
+    ) {
+      return null;
+    }
+    const viable = await this.hasForwardLink(
+      metadata.links,
+      metadata.position,
+      projection,
+      generation
+    );
+    return viable ? { pano, metadata, projection } : null;
   }
 
   /**
@@ -1237,8 +1380,10 @@ export class StreetViewController {
       );
       if (generation !== this.generation) return null;
       if (!bridge.ok) continue;
-      // 撮影列が変わる経由は高さの乗り換えになりやすいので使わない
+      // 撮影列が変わる経由は高さの乗り換えになりやすいので使わない。
+      // 曲がり角では交差する道の撮影列へ移るのが普通なので許す
       if (
+        !isNearTurn(this.route, from.distanceM) &&
         from.imageDate !== undefined &&
         bridge.metadata.imageDate !== undefined &&
         bridge.metadata.imageDate !== from.imageDate
@@ -1251,23 +1396,28 @@ export class StreetViewController {
         distanceM: Math.max(bridge.projection.distanceM, from.distanceM),
         sideM: bridge.projection.sideM,
       };
-      const nextHeading = this.headingToRouteAhead(
-        next.position,
+      for (const lookaheadM of this.lookaheadsAt(
         next.distanceM,
         LINK_LOOKAHEAD_MIN_METERS
-      );
-      for (const onward of this.rankLinks(bridge.metadata.links, nextHeading)) {
-        if (onward.pano === link.pano) continue;
-        const result = await this.evaluateLink(
-          onward,
-          { ...next, distanceM: from.distanceM },
-          nextHeading,
-          fineMode,
-          false
+      )) {
+        const nextHeading = this.headingToRouteAhead(
+          next.position,
+          next.distanceM,
+          lookaheadM
         );
-        if (generation !== this.generation) return null;
-        if (result.ok) {
-          return { pano: link.pano, ...bridge };
+        for (const onward of this.rankLinks(bridge.metadata.links, nextHeading)) {
+          if (onward.pano === link.pano) continue;
+          const result = await this.evaluateLink(
+            onward,
+            { ...next, distanceM: from.distanceM },
+            nextHeading,
+            fineMode,
+            false
+          );
+          if (generation !== this.generation) return null;
+          if (result.ok) {
+            return { pano: link.pano, ...bridge };
+          }
         }
       }
     }
@@ -1444,6 +1594,10 @@ export class StreetViewController {
       sideDelta: number;
     }> = [];
     const referenceSide = this.referenceSide();
+    const shownLatLng = this.panorama.getPosition?.();
+    const shown = shownLatLng
+      ? { lat: shownLatLng.lat(), lng: shownLatLng.lng() }
+      : null;
 
     for (const query of queries) {
       if (generation !== this.generation) return false;
@@ -1472,6 +1626,8 @@ export class StreetViewController {
           reason,
         });
 
+      // 表示中のパノラマ自身は移動先にならない
+      if (shown && distanceBetweenMeters(shown, found) < 1) continue;
       // 投稿パノラマ（建物内・遊歩道など）へは再同期しない
       if (!isOfficialPano(data.location?.pano, data.copyright)) {
         reject("contributed");
@@ -1521,7 +1677,9 @@ export class StreetViewController {
     );
 
     const stalledM = this.targetDistance - this.panoDistance;
-    const relaxed = stalledM >= RESYNC_DATE_RELAX_DISTANCE_METERS;
+    const stalledLong = stalledM >= RESYNC_DATE_RELAX_DISTANCE_METERS;
+    // 曲がり角では曲がった先の撮影列が別なのが普通なので、50m待たずに移ってよい
+    const atTurn = isAroundTurn(this.route, this.panoDistance);
 
     for (const candidate of candidates) {
       const { data, found, projection } = candidate;
@@ -1536,18 +1694,18 @@ export class StreetViewController {
           reason,
         });
 
-      if (!relaxed) {
+      const sameTrack =
+        candidate.sameDate && candidate.sideDelta <= MAX_LATERAL_SHIFT_METERS;
+      if (!stalledLong && !sameTrack && !(atTurn && candidate.capturedAlong)) {
         // 同じ撮影列・左右位置の候補がなければ、少し進むまで待つ
-        if (!candidate.sameDate) {
-          logReject("dateChange");
-          return false;
-        }
-        if (candidate.sideDelta > MAX_LATERAL_SHIFT_METERS) {
-          logReject("lateral");
-          return false;
-        }
-      } else {
-        // 保留を解いた再同期でも、行き止まり（駅改札など）へは飛ばない
+        logReject(candidate.sameDate ? "lateral" : "dateChange");
+        return false;
+      }
+      // 撮影列を移る再同期でも、行き止まり（駅改札など）へは飛ばない。
+      // 終点付近はその先がないので求めない
+      const nearEnd =
+        projection.distanceM >= routeDistance - ROUTE_END_MARGIN_METERS;
+      if ((stalledLong || !sameTrack) && !nearEnd) {
         const viable = await this.hasForwardLink(
           data.links ?? [],
           found,

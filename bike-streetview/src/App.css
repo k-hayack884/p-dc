@@ -280,6 +280,7 @@
 .route-card .preview-route-button,
 .route-card .point-label-route-button,
 .route-card .pano-chain-route-button,
+.route-card .refresh-route-button,
 .route-card .edit-route-button,
 .route-card .delete-route-button {
   padding: 5px 9px;
@@ -301,6 +302,16 @@
 .route-card .pano-chain-route-button {
   color: #dcfce7;
   background: rgba(21, 128, 61, 0.78);
+}
+
+.route-card .refresh-route-button {
+  color: #fef3c7;
+  background: rgba(146, 64, 14, 0.78);
+}
+
+.route-card .refresh-route-button:disabled {
+  cursor: wait;
+  opacity: 0.6;
 }
 
 .route-card .edit-route-button {

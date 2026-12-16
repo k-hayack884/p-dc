@@ -5,6 +5,7 @@ import {
   importAppData,
   parseAppDataExport,
   serializeAppDataExport,
+  toTransferRoutes,
 } from "./appDataTransfer";
 
 describe("appDataTransfer", () => {
@@ -39,6 +40,37 @@ describe("appDataTransfer", () => {
     expect(window.localStorage.getItem("bike-streetview:route-titles")).toBe(
       "{}"
     );
+  });
+
+  it("ルートは入力した内容だけを書き出し、経路の点を含めない", () => {
+    const request = {
+      name: "n",
+      origin: "a",
+      destination: "b",
+      intermediates: [],
+      travelMode: "AUTO" as const,
+      includeElevation: true,
+    };
+    const settings = { segments: [true], extraRanges: [] };
+    const routes = toTransferRoutes(
+      [
+        {
+          id: "custom-1",
+          createdAt: "x",
+          request,
+          routeType: "自転車ルート",
+          route: { name: "n", intervalMeters: 50, points: [] },
+        },
+      ],
+      { "custom-1": settings, "custom-2": settings }
+    );
+    const parsed = parseAppDataExport(
+      serializeAppDataExport(exportAppData(window.localStorage, routes))
+    );
+
+    expect(parsed.routes).toEqual([
+      { id: "custom-1", createdAt: "x", request, panoChainSettings: settings },
+    ]);
   });
 
   it("読み込み時に既存のBike Street Viewデータを残してバックアップする", () => {

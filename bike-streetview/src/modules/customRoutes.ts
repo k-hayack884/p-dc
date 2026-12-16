@@ -17,6 +17,8 @@ const LEGACY_STORAGE_KEY = "bike-streetview:custom-routes";
 export type CustomRoute = {
   id: string;
   createdAt: string;
+  /** 経路をRoutes APIから取得した日時。曲がり角を残す形式より前のデータには無い */
+  fetchedAt?: string;
   request: CreateGoogleRouteRequest;
   route: Route;
   routeType: GoogleRoutesResult["routeType"];
@@ -98,13 +100,19 @@ export async function saveCustomRoute(
   const customRoute: CustomRoute = {
     id: `custom-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
     createdAt: new Date().toISOString(),
+    fetchedAt: new Date().toISOString(),
     request,
     route: result.route,
     routeType: result.routeType,
     ...(panoSegments ? { panoSegments } : {}),
   };
-  await putLocalItem(API_PATH, customRoute.id, customRoute, LABEL);
+  await putCustomRoute(customRoute);
   return customRoute;
+}
+
+/** 同じIDのルートを置き換える（無ければ追加する） */
+export async function putCustomRoute(customRoute: CustomRoute): Promise<void> {
+  await putLocalItem(API_PATH, customRoute.id, customRoute, LABEL);
 }
 
 export async function deleteCustomRoute(routeId: string): Promise<void> {

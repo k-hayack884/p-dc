@@ -1,13 +1,27 @@
+import type { CustomRoute } from "./customRoutes";
+import type { PanoChainSettings } from "./panoChainSegments";
+
 const STORAGE_PREFIX = "bike-streetview:";
 const BACKUP_STORAGE_PREFIX = "bike-streetview-backup:";
 const EXPORT_SCHEMA = "bike-streetview-local-data";
 const EXPORT_VERSION = 1;
+
+/**
+ * 移行するルート。利用者が入力した内容だけを持ち、経路の点や標高は含めない
+ * （移行先でRoutes APIから取得し直す）。
+ */
+export type TransferRoute = Pick<
+  CustomRoute,
+  "id" | "createdAt" | "request" | "panoSegments"
+> & { panoChainSettings?: PanoChainSettings };
 
 export type AppDataExport = {
   schema: typeof EXPORT_SCHEMA;
   version: typeof EXPORT_VERSION;
   exportedAt: string;
   items: Record<string, string>;
+  /** 以前の書き出しデータには無い */
+  routes?: TransferRoute[];
 };
 
 export type ImportAppDataResult = {
@@ -16,7 +30,36 @@ export type ImportAppDataResult = {
   backupKey: string | null;
 };
 
-export function exportAppData(storage: Storage): AppDataExport {
+export function toTransferRoutes(
+  customRoutes: CustomRoute[],
+  settings: Record<string, PanoChainSettings>
+): TransferRoute[] {
+  return customRoutes.map(({ id, createdAt, request, panoSegments }) => ({
+    id,
+    createdAt,
+    request,
+    ...(panoSegments ? { panoSegments } : {}),
+    ...(settings[id] ? { panoChainSettings: settings[id] } : {}),
+  }));
+}
+
+function isTransferRoute(value: unknown): value is TransferRoute {
+  if (!value || typeof value !== "object") return false;
+  const route = value as Partial<TransferRoute>;
+  return (
+    typeof route.id === "string" &&
+    typeof route.createdAt === "string" &&
+    typeof route.request?.name === "string" &&
+    Boolean(route.request.origin) &&
+    Boolean(route.request.destination) &&
+    Array.isArray(route.request.intermediates)
+  );
+}
+
+export function exportAppData(
+  storage: Storage,
+  routes: TransferRoute[] = []
+): AppDataExport {
   const items: Record<string, string> = {};
 
   for (let index = 0; index < storage.length; index++) {
@@ -34,6 +77,7 @@ export function exportAppData(storage: Storage): AppDataExport {
     version: EXPORT_VERSION,
     exportedAt: new Date().toISOString(),
     items,
+    ...(routes.length > 0 ? { routes } : {}),
   };
 }
 
@@ -76,6 +120,9 @@ export function parseAppDataExport(jsonText: string): AppDataExport {
     version: parsed.version,
     exportedAt: parsed.exportedAt,
     items: parsed.items,
+    ...(Array.isArray(parsed.routes)
+      ? { routes: parsed.routes.filter(isTransferRoute) }
+      : {}),
   };
 }
 

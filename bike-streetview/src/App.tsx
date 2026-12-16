@@ -37,6 +37,7 @@ import {
 import {
   deleteCustomRoute,
   loadCustomRoutes,
+  putCustomRoute,
   type CustomRoute,
 } from "./modules/customRoutes";
 import { RouteCreator } from "./RouteCreator";
@@ -58,12 +59,19 @@ import {
 import {
   deletePanoChainSettings,
   loadPanoChainSettings,
+  savePanoChainSettings,
 } from "./modules/panoChainSettingsStore";
 import type { PanoChainSectionPoint } from "./PanoChainEditor";
 import {
   clearRouteProgress,
   loadRouteProgress,
+  saveRouteProgress,
 } from "./modules/routeProgress";
+import {
+  needsRouteRefresh,
+  refetchCustomRoute,
+  remapProgress,
+} from "./modules/routeRefresh";
 import { countRouteCompletions } from "./modules/routeCompletions";
 import {
   isGoalDistance,
@@ -75,6 +83,8 @@ import {
   importAppData,
   parseAppDataExport,
   serializeAppDataExport,
+  toTransferRoutes,
+  type TransferRoute,
 } from "./modules/appDataTransfer";
 import { reverseGeocodeArea } from "./modules/locationAddress";
 import routeKmzUrl from "../routes/sources/osaka-kyoto-yodogawa.kmz?url";
@@ -603,6 +613,9 @@ export default function App() {
   const [svContainer, setSvContainer] = useState<HTMLDivElement | null>(null);
   const [selectedRouteId, setSelectedRouteId] = useState<string | null>(null);
   const [customRoutes, setCustomRoutes] = useState<CustomRoute[]>([]);
+  const [refreshingRouteId, setRefreshingRouteId] = useState<string | null>(
+    null
+  );
   const [storageError, setStorageError] = useState<string | null>(null);
   useEffect(() => {
     let cancelled = false;
@@ -1333,8 +1346,112 @@ export default function App() {
     setPointLabelEditor(null);
   };
 
-  const exportLocalData = () => {
-    const exportData = exportAppData(window.localStorage);
+  const refreshRoute = async (routeId: string) => {
+    const current = findCustomRoute(routeId, customRoutes);
+    if (!current || refreshingRouteId) return;
+    const hasChain = Boolean(panoChains[routeId]);
+    if (
+      !window.confirm(
+        `「${current.route.name}」の経路を、入力した地点から取得し直しますか？\n走行進捗は新しい経路の最寄り地点に合わせます。${
+          hasChain ? "\nパノラマ列は作り直しが必要になります。" : ""
+        }`
+      )
+    ) {
+      return;
+    }
+
+    setRefreshingRouteId(routeId);
+    setDataTransferMessage(null);
+    setStorageError(null);
+    try {
+      const { customRoute, warning } = await refetchCustomRoute(current);
+      const oldKm = totalDistance(current.route) / 1000;
+      const newKm = totalDistance(customRoute.route) / 1000;
+      // 経路や移動手段が大きく変わるときは、置き換える前に確かめる
+      if (
+        (Math.abs(newKm - oldKm) > oldKm * 0.02 ||
+          customRoute.routeType !== current.routeType) &&
+        !window.confirm(
+          `以前と違う経路が見つかりました。\n${current.routeType} ${oldKm.toFixed(
+            2
+          )} km → ${customRoute.routeType} ${newKm.toFixed(2)} km\n${
+            warning ? `${warning}\n` : ""
+          }置き換えますか？`
+        )
+      ) {
+        return;
+      }
+      const progress = remapProgress(
+        current.route,
+        customRoute.route,
+        loadRouteProgress(routeId)
+      );
+      await putCustomRoute(customRoute);
+      clearRouteProgress(routeId);
+      if (progress > 0) saveRouteProgress(routeId, progress);
+      setCustomRoutes((routes) =>
+        routes.map((route) => (route.id === routeId ? customRoute : route))
+      );
+      setDataTransferMessage(
+        `「${customRoute.route.name}」の経路を取得し直しました（${newKm.toFixed(2)} km）。`
+      );
+    } catch (error) {
+      setStorageError(
+        `経路を取得し直せませんでした。以前の経路はそのまま残っています: ${
+          (error as Error).message
+        }`
+      );
+    } finally {
+      setRefreshingRouteId(null);
+    }
+  };
+
+  /** 移行データのルートを、このPCに無いものだけ取得し直して保存する */
+  const importTransferRoutes = async (routes: TransferRoute[]) => {
+    const existingIds = new Set(
+      (await loadCustomRoutes()).map((route) => route.id)
+    );
+    const failures: string[] = [];
+    let importedCount = 0;
+    // 追加したものが先頭に来るため、後ろから保存して元の並びを保つ
+    for (const { panoChainSettings, ...route } of routes.toReversed()) {
+      if (existingIds.has(route.id)) continue;
+      try {
+        const { customRoute } = await refetchCustomRoute({
+          ...route,
+          route: { name: route.request.name, intervalMeters: 50, points: [] },
+          routeType: "自転車ルート",
+        });
+        if (panoChainSettings) {
+          await savePanoChainSettings(route.id, panoChainSettings);
+        }
+        await putCustomRoute(customRoute);
+        importedCount += 1;
+      } catch (error) {
+        failures.push(`${route.request.name}（${(error as Error).message}）`);
+      }
+    }
+    return { importedCount, failures };
+  };
+
+  const exportLocalData = async () => {
+    let exportData;
+    try {
+      // 画面の一覧は読み込みに失敗していることがあるため、保存先から読み直す
+      const [routes, settings] = await Promise.all([
+        loadCustomRoutes(),
+        loadPanoChainSettings(),
+      ]);
+      exportData = exportAppData(
+        window.localStorage,
+        toTransferRoutes(routes, settings)
+      );
+    } catch (error) {
+      setDataTransferMessage(
+        `書き出しに失敗しました: ${(error as Error).message}`
+      );
+      return;
+    }
     const fileContent = serializeAppDataExport(exportData);
     const blob = new Blob([fileContent], { type: "application/json" });
     const url = window.URL.createObjectURL(blob);
@@ -1346,7 +1463,9 @@ export default function App() {
     link.remove();
     window.URL.revokeObjectURL(url);
     setDataTransferMessage(
-      `${Object.keys(exportData.items).length}件のデータを書き出しました。`
+      `ルート${exportData.routes?.length ?? 0}件と設定${
+        Object.keys(exportData.items).length
+      }件を書き出しました。`
     );
   };
 
@@ -1368,9 +1487,15 @@ export default function App() {
       const text = await file.text();
       const exportData = parseAppDataExport(text);
       const result = importAppData(window.localStorage, exportData);
+      setDataTransferMessage("ルートを取得しています…");
+      const routes = await importTransferRoutes(exportData.routes ?? []);
       await refreshLocalDataState();
       setDataTransferMessage(
-        `${result.importedCount}件のデータを読み込みました。`
+        `ルート${routes.importedCount}件と設定${result.importedCount}件を読み込みました。${
+          routes.failures.length > 0
+            ? `取得できなかったルート: ${routes.failures.join("、")}。同じファイルを読み込み直すと、残りだけをやり直します。`
+            : ""
+        }`
       );
     } catch (error) {
       setDataTransferMessage(
@@ -1523,7 +1648,7 @@ export default function App() {
             <div>
               <strong>Mac / Windows データ移行</strong>
               <p>
-                ルート名、説明、地点ラベル、進捗、完走履歴をJSONで引き継げます。作成したルート本体は含まれないため、.dataフォルダも移行先へコピーしてください。
+                作成したルートの地点、区間の設定、ルート名、進捗、完走履歴をJSONで引き継げます。経路は読み込み時に取得し直すため、移行先にもAPIキーが必要です。
               </p>
             </div>
             <div className="data-transfer-actions">
@@ -1605,6 +1730,15 @@ export default function App() {
                 onPreview={openRoutePreview}
                 onEditPoints={openPointLabelEdit}
                 chainStatus={chainStatusLabel(panoChains[customRoute.id])}
+                refreshLabel={
+                  refreshingRouteId === customRoute.id
+                    ? "取得中…"
+                    : needsRouteRefresh(customRoute)
+                      ? "経路を更新（推奨）"
+                      : "経路を更新"
+                }
+                refreshDisabled={refreshingRouteId !== null}
+                onRefresh={refreshRoute}
                 onOpenChain={API_KEY ? openChainEditor : undefined}
                 onDelete={removeRouteFromList}
                 onStartEdit={startRouteEdit}
@@ -1872,12 +2006,15 @@ function MiniRouteMap({
     () =>
       projectRouteForMiniMap(
         route,
-        currentDistanceM,
         waypoints,
         startLabel,
         goalLabel
       ),
-    [currentDistanceM, goalLabel, route, startLabel, waypoints]
+    [goalLabel, route, startLabel, waypoints]
+  );
+  // 線は固定なので、走行中は現在地だけを計算する
+  const current = projection.project(
+    getPointAtDistance(route, currentDistanceM)
   );
 
   return (
@@ -1922,8 +2059,8 @@ function MiniRouteMap({
         />
         <circle
           className="mini-route-map-current"
-          cx={projection.current.x}
-          cy={projection.current.y}
+          cx={current.x}
+          cy={current.y}
           r="5"
         />
         {projection.labels.map((label, index) => (
@@ -1945,7 +2082,6 @@ function MiniRouteMap({
 
 function projectRouteForMiniMap(
   route: Route,
-  currentDistanceM: number,
   waypoints: RouteMapMarker[],
   startLabel?: string,
   goalLabel?: string
@@ -1953,7 +2089,7 @@ function projectRouteForMiniMap(
   polyline: string;
   start: { x: number; y: number };
   goal: { x: number; y: number };
-  current: { x: number; y: number };
+  project: (point: { lat: number; lng: number }) => { x: number; y: number };
   waypoints: Array<{ x: number; y: number }>;
   labels: Array<{ x: number; y: number; text: string }>;
 } {
@@ -1985,7 +2121,6 @@ function projectRouteForMiniMap(
   const projectedPoints = points.map(project);
   const start = projectedPoints[0];
   const goal = projectedPoints[projectedPoints.length - 1];
-  const currentPoint = getPointAtDistance(route, currentDistanceM);
   const projectedWaypoints = waypoints.map((waypoint) => ({
     ...project(waypoint),
     label: waypoint.label,
@@ -2012,7 +2147,7 @@ function projectRouteForMiniMap(
       .join(" "),
     start,
     goal,
-    current: project(currentPoint),
+    project,
     waypoints: projectedWaypoints,
     labels,
   };
@@ -2082,6 +2217,10 @@ type RouteCardProps = {
   /** パノラマ列の状態表示（例: 「作成済み・要確認3」）。未作成ならundefined */
   chainStatus?: string;
   onOpenChain?: (routeId: string, title: string) => void;
+  /** 作成したルートだけが持つ「経路を取得し直す」ボタン */
+  refreshLabel?: string;
+  refreshDisabled?: boolean;
+  onRefresh?: (routeId: string) => void;
   onDelete: (routeId: string) => void;
   onStartEdit: (
     routeId: string,
@@ -2110,6 +2249,9 @@ function RouteCard({
   onEditPoints,
   chainStatus,
   onOpenChain,
+  refreshLabel,
+  refreshDisabled,
+  onRefresh,
   onDelete,
   onStartEdit,
   onChangeEdit,
@@ -2198,6 +2340,17 @@ function RouteCard({
                 onClick={() => onOpenChain(routeId, title)}
               >
                 パノラマ列{chainStatus ? `（${chainStatus}）` : ""}
+              </button>
+            )}
+            {onRefresh && (
+              <button
+                className="refresh-route-button"
+                aria-label={`${title}の経路を取得し直す`}
+                title="入力した地点から経路を取得し直し、曲がり角の形を正しくします"
+                disabled={refreshDisabled}
+                onClick={() => onRefresh(routeId)}
+              >
+                {refreshLabel}
               </button>
             )}
             <button
