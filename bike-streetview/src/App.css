@@ -776,6 +776,25 @@
   inset: 0;
 }
 
+/* 移動中に景色だけを隠す。速度などの表示（z-index: 10）より下に置く */
+.streetview-mask {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  background: #000;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 200ms ease-in-out;
+}
+
+.streetview-mask.is-soft {
+  opacity: 0.35;
+}
+
+.streetview-mask.is-black {
+  opacity: 1;
+}
+
 .placeholder {
   position: absolute;
   inset: 0;
@@ -1102,10 +1121,15 @@
   left: 50%;
   transform: translateX(-50%);
   background: rgba(0, 0, 0, 0.6);
-  border-radius: 999px;
+  border-radius: 24px;
   padding: 8px 20px;
   font-size: 13px;
   display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  width: max-content;
+  max-width: calc(100vw - 24px);
+  box-sizing: border-box;
   align-items: center;
   gap: 12px;
   z-index: 10;
@@ -1211,6 +1235,153 @@
 
 .reset-dialog-actions .danger-button {
   background: #dc2626;
+}
+
+.motion-mode-select {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+}
+
+.motion-mode-select select {
+  padding: 6px 10px;
+  border: 0;
+  border-radius: 999px;
+  color: #fff;
+  font: inherit;
+  background: #475569;
+}
+
+.controls .motion-trial-running {
+  background: #b45309;
+}
+
+.controls button:disabled,
+.motion-trial-primary:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.motion-trial-dialog {
+  width: min(680px, 100%);
+  max-height: calc(100vh - 48px);
+  overflow-y: auto;
+}
+
+.motion-trial-dialog p + p {
+  margin-top: 8px;
+}
+
+.motion-trial-dialog .motion-trial-warning {
+  color: #fcd34d;
+}
+
+.motion-trial-dialog fieldset {
+  margin: 16px 0 0;
+  padding: 0;
+  border: 0;
+  font-size: 14px;
+}
+
+.motion-trial-dialog legend {
+  margin-bottom: 8px;
+  padding: 0;
+  font-weight: 700;
+}
+
+.motion-trial-modes {
+  display: grid;
+  gap: 8px;
+}
+
+.motion-trial-modes label {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.motion-trial-modes small {
+  display: block;
+  color: #94a3b8;
+}
+
+.motion-trial-scale {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+}
+
+.motion-trial-scale label,
+.motion-trial-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.motion-trial-field {
+  display: flex;
+  margin-top: 14px;
+  font-size: 14px;
+}
+
+.motion-trial-field input[type="number"],
+.motion-trial-field input[type="text"] {
+  padding: 6px 10px;
+  border: 1px solid #475569;
+  border-radius: 8px;
+  color: #fff;
+  font: inherit;
+  background: #0f172a;
+}
+
+.motion-trial-field input[type="number"] {
+  width: 72px;
+}
+
+.motion-trial-field input[type="text"] {
+  flex: 1;
+}
+
+.motion-trial-history {
+  max-height: 200px;
+  margin-top: 16px;
+  overflow: auto;
+}
+
+.motion-trial-history table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.motion-trial-history th,
+.motion-trial-history td {
+  padding: 5px 8px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+  text-align: left;
+}
+
+.motion-trial-history button {
+  padding: 3px 9px;
+  border: 0;
+  border-radius: 999px;
+  color: #fff;
+  background: #475569;
+  cursor: pointer;
+}
+
+.reset-dialog-actions .motion-trial-primary {
+  background: #2563eb;
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
 }
 
 @media (max-width: 640px) {

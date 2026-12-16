@@ -19,6 +19,7 @@ import {
   loadMapsApi,
   StreetViewController,
   type StreetViewDiagnosticEntry,
+  type StreetViewMask,
   type StreetViewMotionMode,
 } from "./modules/streetViewController";
 import { ADDRESS_UPDATE_INTERVAL_METERS } from "./modules/streetViewPolicy";
@@ -41,6 +42,23 @@ import {
   type CustomRoute,
 } from "./modules/customRoutes";
 import { RouteCreator } from "./RouteCreator";
+import {
+  MotionTrialResultDialog,
+  MotionTrialStartDialog,
+} from "./MotionTrialDialog";
+import {
+  formatDuration,
+  isMotionMode,
+  loadMotionTrials,
+  MOTION_MODES,
+  motionModeLabel,
+  MotionTrialRecorder,
+  saveMotionTrials,
+  TRIAL_TARGET_SECONDS,
+  type MotionTrial,
+  type MotionTrialAnswers,
+  type MotionTrialMeasurement,
+} from "./modules/motionTrial";
 import { PanoChainEditor } from "./PanoChainEditor";
 import {
   isChainStale,
@@ -98,10 +116,15 @@ const MOTION_MODE_KEY = "bike-streetview:motion-mode";
 
 function loadMotionMode(): StreetViewMotionMode {
   // 既定は「まとめ」（直線は約50mごと・曲がり角付近のみ1枚ずつ）
-  return window.localStorage.getItem(MOTION_MODE_KEY) === "smooth"
-    ? "smooth"
-    : "hop";
+  const saved = window.localStorage.getItem(MOTION_MODE_KEY);
+  return isMotionMode(saved) ? saved : "hop";
 }
+
+/** 酔いの比較で計測中の走行 */
+type ActiveTrial = Pick<
+  MotionTrial,
+  "startedAt" | "mode" | "routeId" | "routeName" | "startDistanceM" | "usesChain"
+>;
 const MINI_MAP_WIDTH = 330;
 const MINI_MAP_HEIGHT = 210;
 const MINI_MAP_PADDING = 21;
@@ -672,6 +695,15 @@ export default function App() {
   const [sensorMode, setSensorMode] = useState<SensorMode>("keyboard");
   const [motionMode, setMotionMode] =
     useState<StreetViewMotionMode>(loadMotionMode);
+  const [screenMask, setScreenMask] = useState<StreetViewMask>("none");
+  const [motionTrials, setMotionTrials] =
+    useState<MotionTrial[]>(loadMotionTrials);
+  const [trialStartOpen, setTrialStartOpen] = useState(false);
+  const [activeTrial, setActiveTrial] = useState<ActiveTrial | null>(null);
+  const [trialSeconds, setTrialSeconds] = useState(0);
+  const [trialResult, setTrialResult] = useState<MotionTrialMeasurement | null>(
+    null
+  );
   const [virtualTargetRpm, setVirtualTargetRpm] = useState(0);
   const [virtualConnected, setVirtualConnected] = useState(true);
   const [resetConfirmationOpen, setResetConfirmationOpen] = useState(false);
@@ -698,6 +730,8 @@ export default function App() {
   const recorderRef = useRef<RideProgressRecorder | null>(null);
   const controllerRef = useRef<StreetViewController | null>(null);
   const motionModeRef = useRef<StreetViewMotionMode>(loadMotionMode());
+  const trialRecorderRef = useRef<MotionTrialRecorder | null>(null);
+  const trialPausedRef = useRef(false);
   const sensorRef = useRef<SensorAdapter | null>(null);
   const serialRef = useRef<SerialSensor | null>(null);
   const virtualRef = useRef<VirtualEsp32Sensor | null>(null);
@@ -948,6 +982,7 @@ export default function App() {
             : undefined
         );
         controller.setMotionMode(motionModeRef.current);
+        controller.onMaskChange = setScreenMask;
         controllerRef.current = controller;
         if (new URLSearchParams(window.location.search).has("debug")) {
           // 検証用: DevToolsで copy(bikeSvDiagnostics()) するとステップ履歴を取得できる
@@ -1018,6 +1053,7 @@ export default function App() {
       const speed = sensor.getSpeedMps() * gradeFactor(currentPoint.grade);
       const speedKmh = speed * 3.6;
       const routeDistanceMeters = totalDistance(route);
+      const previousDistance = distanceRef.current;
       distanceRef.current = Math.min(
         distanceRef.current + speed * dt,
         routeDistanceMeters
@@ -1027,6 +1063,16 @@ export default function App() {
 
       const ctrl = controllerRef.current;
       ctrl?.setTarget(distanceRef.current);
+      const trialRecorder = trialRecorderRef.current;
+      if (trialRecorder && ctrl && !trialPausedRef.current) {
+        trialRecorder.update({
+          seconds: dt,
+          advancedM: distanceRef.current - previousDistance,
+          lagM: ctrl.lagMeters,
+          stats: ctrl.motionStats,
+        });
+        setTrialSeconds(Math.floor(trialRecorder.seconds));
+      }
 
       setHud({
         speedKmh,
@@ -1556,6 +1602,13 @@ export default function App() {
 
   const returnToRouteSelection = () => {
     if (
+      activeTrial &&
+      !window.confirm("酔いの比較を計測中です。記録せずにルートを離れますか？")
+    ) {
+      return;
+    }
+    clearTrial();
+    if (
       route &&
       selectedRouteId &&
       isGoalDistance(distanceRef.current, totalDistance(route))
@@ -1590,13 +1643,74 @@ export default function App() {
     setResetConfirmationOpen(false);
   };
 
-  const toggleMotionMode = () => {
-    const next: StreetViewMotionMode =
-      motionMode === "smooth" ? "hop" : "smooth";
+  const changeMotionMode = (next: StreetViewMotionMode) => {
     setMotionMode(next);
     motionModeRef.current = next;
     window.localStorage.setItem(MOTION_MODE_KEY, next);
     controllerRef.current?.setMotionMode(next);
+  };
+
+  const startTrial = (mode: StreetViewMotionMode) => {
+    if (!route || !selectedRouteId) return;
+    changeMotionMode(mode);
+    trialRecorderRef.current = new MotionTrialRecorder();
+    trialPausedRef.current = false;
+    setTrialSeconds(0);
+    setActiveTrial({
+      startedAt: new Date().toISOString(),
+      mode,
+      routeId: selectedRouteId,
+      routeName: route.name,
+      startDistanceM: Math.round(distanceRef.current),
+      usesChain: svUsesChain,
+    });
+    setTrialStartOpen(false);
+  };
+
+  const finishTrial = () => {
+    const recorder = trialRecorderRef.current;
+    if (!recorder) return;
+    trialPausedRef.current = true;
+    recorder.pause();
+    setTrialResult(recorder.measurement());
+  };
+
+  const resumeTrial = () => {
+    trialPausedRef.current = false;
+    setTrialResult(null);
+  };
+
+  const clearTrial = () => {
+    trialRecorderRef.current = null;
+    trialPausedRef.current = false;
+    setActiveTrial(null);
+    setTrialResult(null);
+    setTrialStartOpen(false);
+  };
+
+  const updateTrials = (trials: MotionTrial[]): boolean => {
+    try {
+      saveMotionTrials(trials);
+    } catch (error) {
+      alert(`記録を保存できませんでした。\n${(error as Error).message}`);
+      return false;
+    }
+    setMotionTrials(trials);
+    return true;
+  };
+
+  const saveTrial = (answers: MotionTrialAnswers) => {
+    if (!activeTrial || !trialResult) return;
+    const saved = updateTrials([
+      ...motionTrials,
+      { id: crypto.randomUUID(), ...activeTrial, ...trialResult, ...answers },
+    ]);
+    if (saved) clearTrial();
+  };
+
+  const deleteTrial = (id: string) => {
+    if (!window.confirm("この記録を削除しますか？")) return;
+    updateTrials(motionTrials.filter((trial) => trial.id !== id));
   };
 
   const confirmReset = () => {
@@ -1809,7 +1923,17 @@ export default function App() {
   return (
     <div className="app" key="route-running">
       {API_KEY ? (
-        <div key={selectedRouteId} ref={setSvContainer} className="streetview" />
+        <>
+          <div
+            key={selectedRouteId}
+            ref={setSvContainer}
+            className="streetview"
+          />
+          <div
+            className={`streetview-mask is-${screenMask}`}
+            aria-hidden="true"
+          />
+        </>
       ) : (
         <div className="placeholder">
           <h2>Street View 未接続</h2>
@@ -1922,17 +2046,44 @@ export default function App() {
 
       <div className="controls">
         <span>↑/↓: 速度 ｜ Space: 停止</span>
-        <button
-          className="secondary-button"
-          onClick={toggleMotionMode}
-          title={
-            motionMode === "smooth"
-              ? "1枚ずつ移動アニメーションで進みます。酔いやすい場合は「まとめ移動」へ"
-              : "直線は約50mごと、曲がり角付近は1枚ずつ切り替えます。移動感がほしい場合は「なめらか」へ"
-          }
-        >
-          移動: {motionMode === "smooth" ? "なめらか" : "まとめ"}
-        </button>
+        {activeTrial ? (
+          <button className="motion-trial-running" onClick={finishTrial}>
+            「{motionModeLabel(activeTrial.mode)}」計測中{" "}
+            {formatDuration(trialSeconds)}
+            {trialSeconds >= TRIAL_TARGET_SECONDS && "（目標達成）"} ｜ 終了
+          </button>
+        ) : (
+          <>
+            <label className="motion-mode-select">
+              移動:
+              <select
+                value={motionMode}
+                title={
+                  MOTION_MODES.find(({ mode }) => mode === motionMode)
+                    ?.description
+                }
+                onChange={(event) => {
+                  changeMotionMode(event.target.value as StreetViewMotionMode);
+                  // 続けて↑/↓を押したとき、速度ではなく方式が変わるのを防ぐ
+                  event.target.blur();
+                }}
+              >
+                {MOTION_MODES.map(({ mode, label }) => (
+                  <option key={mode} value={mode}>
+                    {label}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <button
+              className="secondary-button"
+              disabled={!mapsReady}
+              onClick={() => setTrialStartOpen(true)}
+            >
+              酔いの比較
+            </button>
+          </>
+        )}
         <button
           className="danger-button"
           onClick={() => setResetConfirmationOpen(true)}
@@ -1956,6 +2107,25 @@ export default function App() {
       </div>
 
       <div className="route-name">{route.name}</div>
+
+      {trialStartOpen && (
+        <MotionTrialStartDialog
+          trials={motionTrials}
+          usesChain={svUsesChain}
+          onStart={startTrial}
+          onDelete={deleteTrial}
+          onClose={() => setTrialStartOpen(false)}
+        />
+      )}
+      {activeTrial && trialResult && (
+        <MotionTrialResultDialog
+          mode={activeTrial.mode}
+          measurement={trialResult}
+          onSave={saveTrial}
+          onResume={resumeTrial}
+          onDiscard={clearTrial}
+        />
+      )}
 
       {resetConfirmationOpen && (
         <div

@@ -19,6 +19,26 @@ describe("KeyboardSensorのリセット確認", () => {
     sensor.stop();
   });
 
+  it("入力欄での入力は、走行の操作として扱わない", () => {
+    const sensor = new KeyboardSensor();
+    sensor.onReset = vi.fn();
+    sensor.start();
+    const input = document.createElement("input");
+    document.body.append(input);
+
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp" }));
+    const events = ["r", " "].map(
+      (key) => new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true })
+    );
+    events.forEach((event) => input.dispatchEvent(event));
+
+    expect(sensor.onReset).not.toHaveBeenCalled();
+    expect(sensor.getSpeedMps()).toBeGreaterThan(0);
+    expect(events.some((event) => event.defaultPrevented)).toBe(false);
+    input.remove();
+    sensor.stop();
+  });
+
   it("明示的な停止操作で速度を0にする", () => {
     const sensor = new KeyboardSensor();
     sensor.start();

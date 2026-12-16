@@ -258,6 +258,8 @@ describe("StreetViewController（リンク追従・ハイブリッド方式）",
     vi.clearAllMocks();
     // 実際の間隔（600ms）だと遅いので、間隔そのものを確かめるテスト以外は待たない
     StreetViewController.panoSwitchIntervalMs = 0;
+    StreetViewController.maskFadeMs = 0;
+    StreetViewController.cutSettleMs = 0;
   });
 
   it("初期表示時に近傍のStreet Viewパノラマへ再同期し、課金1回を通知する", async () => {
@@ -1453,6 +1455,65 @@ describe("StreetViewController（リンク追従・ハイブリッド方式）",
       }
       return { graph, chain };
     }
+
+    it.each([
+      ["smooth", 5, []],
+      ["hop", 5, []],
+      ["hop-fade", 5, ["soft", "none"]],
+      ["cut", 1, ["black", "none"]],
+    ] as const)(
+      "直線の進み方: %s では50mを%i枚で進み、画面を隠したら必ず戻す",
+      async (mode, switches, masks) => {
+        const { graph, chain } = chainFixture(12);
+        const mocks = setupMockMaps(graph);
+        const controller = new StreetViewController(
+          document.createElement("div"),
+          makeRoute([0, 0, 0, 0]),
+          0,
+          undefined,
+          chain
+        );
+        await controller.ready;
+        controller.setMotionMode(mode);
+        const seen: string[] = [];
+        controller.onMaskChange = (mask) => seen.push(mask);
+        const before = controller.motionStats.switches;
+
+        await vi.waitFor(() => {
+          controller.setTarget(50);
+          expect(mocks.setPano).toHaveBeenLastCalledWith("c5");
+          expect(controller.lagMeters).toBe(0);
+          expect(seen).toEqual(masks);
+        });
+
+        expect(controller.motionStats.switches - before).toBe(switches);
+        expect(controller.motionStats.failures).toBe(0);
+      }
+    );
+
+    it("暗転で移る途中にリセットしても、画面は隠れたままにならない", async () => {
+      StreetViewController.cutSettleMs = 50;
+      const { graph, chain } = chainFixture(12);
+      setupMockMaps(graph);
+      const controller = new StreetViewController(
+        document.createElement("div"),
+        makeRoute([0, 0, 0, 0]),
+        0,
+        undefined,
+        chain
+      );
+      await controller.ready;
+      controller.setMotionMode("cut");
+      let mask = "none";
+      controller.onMaskChange = (next) => (mask = next);
+
+      controller.setTarget(50);
+      await vi.waitFor(() => expect(mask).toBe("black"));
+      controller.reset(0);
+      await new Promise((resolve) => setTimeout(resolve, 80));
+
+      expect(mask).toBe("none");
+    });
 
     it("開始距離に対応するエントリを表示し、近傍検索はしない", async () => {
       const route = makeRoute([0, 0, 0, 0]);

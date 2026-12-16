@@ -162,6 +162,15 @@ const MAX_STEPS_PER_ADVANCE = 3;
  * 完了時にStreet View側が古い画像へ戻してしまう（実測。150〜400ms間隔で発生）
  */
 const PANO_SWITCH_INTERVAL_MS = 600;
+/** 移動中に画面を隠す・戻すフェードの時間 [ms] */
+const MASK_FADE_MS = 200;
+/**
+ * 暗転したまま画像の読み込みを待つ時間 [ms]。
+ * 高解像度の画像は、多くが要求から0.6〜0.8秒で届く（実測）
+ */
+const CUT_SETTLE_MS = 800;
+/** 切り替えの応答が遅いとみなす時間 [ms] */
+const SLOW_SWITCH_MS = 1000;
 /** setPano後のリンク更新待ちタイムアウト [ms] */
 const PANO_CHANGE_TIMEOUT_MS = 3000;
 /** 視線方向の補間時間 [ms] */
@@ -251,9 +260,26 @@ export type StreetViewDiagnosticEntry = {
 /**
  * 移動の見せ方。
  * - smooth: 隣のパノラマへ1枚ずつsetPanoし、Street View標準の移動アニメーションを見せる（移動感重視）
- * - hop: リンク鎖をまとめて移動し、遷移回数を減らす（酔いにくさ重視・カット表示）
+ * - hop: 直線は約50mぶんためてから、途中の画像を続けて表示して進む
+ * - hop-fade: hopと同じ進み方で、進む間だけ画面を薄く暗くする
+ * - cut: hopと同じ間隔で、途中の画像を見せず、暗転している間に移る
+ * 曲がり角の近くは、どの方式も1枚ずつ進む（比較の条件をそろえる）
  */
-export type StreetViewMotionMode = "smooth" | "hop";
+export type StreetViewMotionMode = "smooth" | "hop" | "hop-fade" | "cut";
+
+/** 移動中に画面へかぶせるもの（soft: 薄く暗くする / black: 完全に隠す） */
+export type StreetViewMask = "none" | "soft" | "black";
+
+/** 画像の切り替えの記録（酔いの比較用。増え続ける値） */
+export type StreetViewMotionStats = {
+  switches: number;
+  /** 表示できなかった切り替え */
+  failures: number;
+  /** 応答に1秒以上かかった切り替え */
+  slowSwitches: number;
+  /** 要求から応答までの合計 [ms] */
+  responseTotalMs: number;
+};
 
 export function normalizeHeading(heading: number): number {
   return ((heading % 360) + 360) % 360;
@@ -563,6 +589,19 @@ export function maxStepOffset(
 export class StreetViewController {
   /** 画像の切り替えをあける最短の間隔 [ms]（テストでは短くする） */
   static panoSwitchIntervalMs = PANO_SWITCH_INTERVAL_MS;
+  /** 画面を隠し終えるまでの時間 [ms]（App.cssの.streetview-maskと合わせる） */
+  static maskFadeMs = MASK_FADE_MS;
+  /** 暗転したまま、移った先の画像が鮮明になるのを待つ時間 [ms] */
+  static cutSettleMs = CUT_SETTLE_MS;
+  /** 移動中の画面の隠し方が変わるときに呼ばれる */
+  onMaskChange?: (mask: StreetViewMask) => void;
+  /** 画像の切り替えの記録 */
+  readonly motionStats: StreetViewMotionStats = {
+    switches: 0,
+    failures: 0,
+    slowSwitches: 0,
+    responseTotalMs: 0,
+  };
   private lastPanoSwitchAt = Number.NEGATIVE_INFINITY;
   private route: Route;
   private panorama: google.maps.StreetViewPanorama;
@@ -982,32 +1021,33 @@ export class StreetViewController {
       }
     }
 
-    // 曲がってから進む: 視線を移動方向へ先に向け、横向きのまま進んで見えるのを防ぐ
-    const moveBearing = bearingBetween(
-      { lat: current.lat, lng: current.lng },
-      { lat: destination.lat, lng: destination.lng }
-    );
-    const pov = this.panorama.getPov?.();
-    if (
-      typeof pov?.heading === "number" &&
-      headingDelta(pov.heading, moveBearing) > TURN_BEFORE_MOVE_DEGREES
-    ) {
-      this.tweenHeading(moveBearing);
-      await sleep(TURN_BEFORE_MOVE_WAIT_MS);
-      if (generation !== this.generation) return "idle";
-    }
-
-    for (const { index, entry } of path) {
-      const moved = await this.setPanoAndWait(entry.pano);
-      if (generation !== this.generation) return "idle";
-      if (!moved) {
-        // あるはずの画像が表示できない（通信失敗など）: 少し間を置いて試し直す
-        this.metadataCache.setTemporary(entry.pano, null);
-        return unavailable();
+    const position = { lat: destination.lat, lng: destination.lng };
+    const moved = await this.showInOrder(
+      path.map(({ entry }) => entry.pano),
+      {
+        generation,
+        hopping: !fineMode,
+        moveBearing: bearingBetween(
+          { lat: current.lat, lng: current.lng },
+          position
+        ),
+        viewHeading: this.headingToRouteAhead(
+          position,
+          destination.distanceM,
+          VIEW_LOOKAHEAD_METERS
+        ),
+        onShown: (order) => {
+          this.chainIndex = path[order].index;
+          this.panoDistance = path[order].entry.distanceM;
+        },
+        onFailed: (order) => {
+          // あるはずの画像が表示できない（通信失敗など）: 少し間を置いて試し直す
+          this.metadataCache.setTemporary(path[order].entry.pano, null);
+        },
       }
-      this.chainIndex = index;
-      this.panoDistance = entry.distanceM;
-    }
+    );
+    if (generation !== this.generation) return "idle";
+    if (!moved) return unavailable();
 
     this.panoStepCount += 1;
     this.log({
@@ -1018,14 +1058,6 @@ export class StreetViewController {
       distanceM: destination.distanceM,
       sideM: destination.sideM,
     });
-    const position = { lat: destination.lat, lng: destination.lng };
-    this.tweenHeading(
-      this.headingToRouteAhead(
-        position,
-        destination.distanceM,
-        VIEW_LOOKAHEAD_METERS
-      )
-    );
     this.onPanoramaChanged?.(destination.distanceM, position, {});
     // 次の画像の確認を先に済ませ、移動のたびに待たないようにする
     const upcoming = chain[this.chainIndex + 1];
@@ -1439,26 +1471,17 @@ export class StreetViewController {
       return false;
     }
 
-    // 曲がってから進む: 視線を実際の移動方向へ先に向けてから移動し、
-    // 横向きのまま進んで見える遷移を防ぐ
-    const moveBearing = bearingBetween(startPosition, current.position);
-    const pov = this.panorama.getPov?.();
-    const povDelta =
-      typeof pov?.heading === "number"
-        ? headingDelta(pov.heading, moveBearing)
-        : 0;
-    if (povDelta > TURN_BEFORE_MOVE_DEGREES) {
-      this.tweenHeading(moveBearing);
-      await sleep(TURN_BEFORE_MOVE_WAIT_MS);
-      if (generation !== this.generation) return false;
-    }
-
-    // まとめ移動: 途中のパノラマを順に表示し、暗転ではなく移動アニメーションで進む
-    for (const pano of path.slice(0, -1)) {
-      const passed = await this.setPanoAndWait(pano);
-      if (!passed || generation !== this.generation) return false;
-    }
-    const moved = await this.setPanoAndWait(candidate.pano);
+    const moved = await this.showInOrder(path, {
+      generation,
+      hopping: !fineMode,
+      moveBearing: bearingBetween(startPosition, current.position),
+      // 移動後は少し先のルート上の点を向く（リンク方向に合わせると斜めを向きやすい）
+      viewHeading: this.headingToRouteAhead(
+        current.position,
+        current.distanceM,
+        VIEW_LOOKAHEAD_METERS
+      ),
+    });
     if (!moved || generation !== this.generation) return false;
 
     const dateChanged =
@@ -1480,14 +1503,6 @@ export class StreetViewController {
       dateChanged,
       rejected: candidate.rejected.length > 0 ? candidate.rejected : undefined,
     });
-    // 移動後は少し先のルート上の点を向く（リンク方向に合わせると斜めを向きやすい）
-    this.tweenHeading(
-      this.headingToRouteAhead(
-        current.position,
-        current.distanceM,
-        VIEW_LOOKAHEAD_METERS
-      )
-    );
     this.onPanoramaChanged?.(this.panoDistance, current.position, {});
     return true;
   }
@@ -1716,6 +1731,74 @@ export class StreetViewController {
     return metadata;
   }
 
+  /** 表示中の画像が、走行位置からどれだけ遅れているか [m] */
+  get lagMeters(): number {
+    return Math.max(0, this.targetDistance - this.panoDistance);
+  }
+
+  /**
+   * 画像を順に表示し、最後に進行方向を向く。最後まで表示できればtrue。
+   * cut の直線では途中を飛ばし、暗転している間に最後の画像へ直接移る
+   */
+  private async showInOrder(
+    panos: string[],
+    options: {
+      generation: number;
+      /** 直線をまとめて進んでいるか（曲がり角の近くの1枚ずつならfalse） */
+      hopping: boolean;
+      moveBearing: number;
+      viewHeading: number;
+      onShown?: (order: number) => void;
+      onFailed?: (order: number) => void;
+    }
+  ): Promise<boolean> {
+    const { generation, hopping, moveBearing, viewHeading } = options;
+    const cut = hopping && this.motionMode === "cut";
+    const masked = cut || (hopping && this.motionMode === "hop-fade");
+    try {
+      if (masked) {
+        this.onMaskChange?.(cut ? "black" : "soft");
+        await sleep(StreetViewController.maskFadeMs);
+        if (generation !== this.generation) return false;
+      }
+
+      // 曲がってから進む: 視線を移動方向へ先に向け、横向きのまま進んで見えるのを防ぐ
+      const pov = this.panorama.getPov?.();
+      if (
+        !cut &&
+        typeof pov?.heading === "number" &&
+        headingDelta(pov.heading, moveBearing) > TURN_BEFORE_MOVE_DEGREES
+      ) {
+        this.tweenHeading(moveBearing);
+        await sleep(TURN_BEFORE_MOVE_WAIT_MS);
+        if (generation !== this.generation) return false;
+      }
+
+      for (let order = cut ? panos.length - 1 : 0; order < panos.length; order += 1) {
+        const shown = await this.setPanoAndWait(panos[order]);
+        if (generation !== this.generation) return false;
+        if (!shown) {
+          options.onFailed?.(order);
+          return false;
+        }
+        options.onShown?.(order);
+      }
+
+      if (cut) {
+        this.cancelHeadingTween();
+        this.panorama.setPov({ heading: normalizeHeading(viewHeading), pitch: 0 });
+        await sleep(StreetViewController.cutSettleMs);
+        if (generation !== this.generation) return false;
+      } else {
+        this.tweenHeading(viewHeading);
+      }
+      return true;
+    } finally {
+      // やり直しになった場合は、reset側で戻している
+      if (masked && generation === this.generation) this.onMaskChange?.("none");
+    }
+  }
+
   /** 前の移動アニメーションが終わるまで待つ */
   private async waitForTransition(): Promise<void> {
     const remainingMs =
@@ -1744,12 +1827,17 @@ export class StreetViewController {
         settled = true;
         listener.remove();
         window.clearTimeout(timer);
+        const responseMs = performance.now() - this.lastPanoSwitchAt;
+        this.motionStats.switches += 1;
+        this.motionStats.responseTotalMs += responseMs;
+        if (responseMs >= SLOW_SWITCH_MS) this.motionStats.slowSwitches += 1;
         resolve(true);
       });
       const timer = window.setTimeout(() => {
         if (settled) return;
         settled = true;
         listener.remove();
+        this.motionStats.failures += 1;
         resolve(false);
       }, PANO_CHANGE_TIMEOUT_MS);
       this.lastPanoSwitchAt = performance.now();
@@ -2079,6 +2167,7 @@ export class StreetViewController {
 
   reset(initialDistance = 0): void {
     this.generation += 1;
+    this.onMaskChange?.("none");
     this.cancelHeadingTween();
     this.targetDistance = initialDistance;
     this.panoDistance = initialDistance;
@@ -2094,6 +2183,7 @@ export class StreetViewController {
 
   destroy(): void {
     this.generation += 1;
+    this.onMaskChange?.("none");
     this.cancelHeadingTween();
     this.panorama.setVisible(false);
   }

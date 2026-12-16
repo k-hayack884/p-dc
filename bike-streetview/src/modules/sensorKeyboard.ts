@@ -27,6 +27,13 @@ export class KeyboardSensor implements SensorAdapter {
   }
 
   private onKey(e: KeyboardEvent): void {
+    // 入力欄や選択肢の操作中は、走行の操作として扱わない
+    if (
+      e.target instanceof Element &&
+      e.target.closest("input, select, textarea")
+    ) {
+      return;
+    }
     switch (e.key) {
       case "ArrowUp":
         e.preventDefault();
