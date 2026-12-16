@@ -280,7 +280,7 @@ describe("StreetViewController（リンク追従・ハイブリッド方式）",
     expect(onPanoramaChanged).toHaveBeenCalledWith(
       expect.any(Number),
       { lat: route.points[0].lat, lng: route.points[0].lng },
-      { syncDistance: true, billed: true }
+      { initial: true, billed: true }
     );
   });
 
@@ -1234,7 +1234,7 @@ describe("StreetViewController（リンク追従・ハイブリッド方式）",
       expect(onPanoramaChanged).toHaveBeenCalledWith(
         30,
         expect.anything(),
-        { syncDistance: true, billed: true }
+        { initial: true, billed: true }
       );
     });
 

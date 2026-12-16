@@ -1,3 +1,8 @@
+import {
+  deleteLocalItem,
+  fetchLocalRecord,
+  putLocalItem,
+} from "./localDataApi";
 import type { PanoChainSettings } from "./panoChainSegments";
 
 /**
@@ -5,6 +10,7 @@ import type { PanoChainSettings } from "./panoChainSegments";
  * 開発サーバーの .data/pano-chain-settings.json に { [routeId]: PanoChainSettings } で保存する。
  */
 const API_PATH = "/api/pano-chain-settings";
+const LABEL = "区間の設定";
 
 function isSettings(value: unknown): value is PanoChainSettings {
   if (!value || typeof value !== "object") return false;
@@ -12,30 +18,19 @@ function isSettings(value: unknown): value is PanoChainSettings {
   return Array.isArray(settings.segments) && Array.isArray(settings.extraRanges);
 }
 
-export async function loadPanoChainSettings(): Promise<Record<string, PanoChainSettings>> {
-  try {
-    const response = await fetch(API_PATH);
-    if (!response.ok) return {};
-    const body = (await response.json()) as unknown;
-    if (!body || typeof body !== "object" || Array.isArray(body)) return {};
-    return Object.fromEntries(
-      Object.entries(body).filter(([, settings]) => isSettings(settings))
-    ) as Record<string, PanoChainSettings>;
-  } catch {
-    return {};
-  }
+export async function loadPanoChainSettings(): Promise<
+  Record<string, PanoChainSettings>
+> {
+  return fetchLocalRecord(API_PATH, LABEL, isSettings);
 }
 
 export async function savePanoChainSettings(
   routeId: string,
   settings: PanoChainSettings
 ): Promise<void> {
-  const all = await loadPanoChainSettings();
-  all[routeId] = settings;
-  const response = await fetch(API_PATH, {
-    method: "PUT",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(all),
-  });
-  if (!response.ok) throw new Error("区間の設定を保存できませんでした");
+  await putLocalItem(API_PATH, routeId, settings, LABEL);
+}
+
+export async function deletePanoChainSettings(routeId: string): Promise<void> {
+  await deleteLocalItem(API_PATH, routeId, LABEL);
 }

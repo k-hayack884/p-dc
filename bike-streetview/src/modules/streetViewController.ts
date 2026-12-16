@@ -143,8 +143,8 @@ const PROJECTION_WINDOW_METERS = 200;
 const METERS_PER_DEGREE_LAT = 111_320;
 
 type PanoramaChangedOptions = {
-  /** 初期表示・リセット時: アプリ側の走行距離をこの値へ同期する */
-  syncDistance?: boolean;
+  /** 初期表示・リセット時の通知。アプリ側の走行距離は変えない（表示地点だけが動く） */
+  initial?: boolean;
   /** パノラマのインスタンス化（Dynamic Street View課金対象）が発生した */
   billed?: boolean;
 };
@@ -601,7 +601,7 @@ export class StreetViewController {
     });
     this.panoStepCount += 1;
     this.onPanoramaChanged?.(entry.distanceM, position, {
-      syncDistance: true,
+      initial: true,
       billed: true,
     });
     return true;
@@ -767,7 +767,7 @@ export class StreetViewController {
           candidateDistance,
           STREET_VIEW_INITIAL_SEARCH_RADII_METERS,
           generation,
-          { syncDistance: true, billed: true },
+          { initial: true, billed: true },
           { strict: false, requireForwardLink }
         );
         if (found) return true;

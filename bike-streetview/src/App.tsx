@@ -46,18 +46,29 @@ import {
   summarizeChain,
   type PanoChain,
 } from "./modules/panoChain";
-import { loadPanoChain, loadPanoChains } from "./modules/panoChainStore";
+import {
+  deletePanoChain,
+  loadPanoChain,
+  loadPanoChains,
+} from "./modules/panoChainStore";
 import {
   locatePointsOnRoute,
   type PanoChainSettings,
 } from "./modules/panoChainSegments";
-import { loadPanoChainSettings } from "./modules/panoChainSettingsStore";
+import {
+  deletePanoChainSettings,
+  loadPanoChainSettings,
+} from "./modules/panoChainSettingsStore";
 import type { PanoChainSectionPoint } from "./PanoChainEditor";
 import {
   clearRouteProgress,
   loadRouteProgress,
-  saveRouteProgress,
 } from "./modules/routeProgress";
+import { countRouteCompletions } from "./modules/routeCompletions";
+import {
+  isGoalDistance,
+  RideProgressRecorder,
+} from "./modules/rideProgressRecorder";
 import {
   appDataExportFilename,
   exportAppData,
@@ -69,7 +80,6 @@ import { reverseGeocodeArea } from "./modules/locationAddress";
 import routeKmzUrl from "../routes/sources/osaka-kyoto-yodogawa.kmz?url";
 
 const API_KEY = import.meta.env.VITE_GOOGLE_MAPS_API_KEY as string | undefined;
-const GOAL_THRESHOLD_METERS = 1;
 const DELETED_BUILT_IN_ROUTES_KEY = "bike-streetview:deleted-built-in-routes";
 const ROUTE_TITLES_KEY = "bike-streetview:route-titles";
 const ROUTE_DESCRIPTIONS_KEY = "bike-streetview:route-descriptions";
@@ -584,15 +594,25 @@ function applyPointLabelOverrides(
   };
 }
 
+function withCompletionCount(source: string, routeId: string): string {
+  const count = countRouteCompletions(routeId);
+  return count > 0 ? `${source}・完走${count}回` : source;
+}
+
 export default function App() {
   const [svContainer, setSvContainer] = useState<HTMLDivElement | null>(null);
   const [selectedRouteId, setSelectedRouteId] = useState<string | null>(null);
   const [customRoutes, setCustomRoutes] = useState<CustomRoute[]>([]);
+  const [storageError, setStorageError] = useState<string | null>(null);
   useEffect(() => {
     let cancelled = false;
-    loadCustomRoutes().then((routes) => {
-      if (!cancelled) setCustomRoutes(routes);
-    });
+    loadCustomRoutes()
+      .then((routes) => {
+        if (!cancelled) setCustomRoutes(routes);
+      })
+      .catch((error: Error) => {
+        if (!cancelled) setStorageError(error.message);
+      });
     return () => {
       cancelled = true;
     };
@@ -662,6 +682,7 @@ export default function App() {
   } | null>(null);
 
   const distanceRef = useRef(0);
+  const recorderRef = useRef<RideProgressRecorder | null>(null);
   const controllerRef = useRef<StreetViewController | null>(null);
   const motionModeRef = useRef<StreetViewMotionMode>(loadMotionMode());
   const sensorRef = useRef<SensorAdapter | null>(null);
@@ -790,9 +811,13 @@ export default function App() {
   useEffect(() => {
     if (selectedRouteId || chainEditor) return;
     let cancelled = false;
-    void loadPanoChains().then((chains) => {
-      if (!cancelled) setPanoChains(chains);
-    });
+    loadPanoChains()
+      .then((chains) => {
+        if (!cancelled) setPanoChains(chains);
+      })
+      .catch((error: Error) => {
+        if (!cancelled) setStorageError(error.message);
+      });
     return () => {
       cancelled = true;
     };
@@ -872,7 +897,13 @@ export default function App() {
         if (cancelled) return;
 
         // 確認済みのパノラマ列があれば、走行中の探索をせずそれを再生する
-        const panoChain = await loadPanoChain(selectedRouteId);
+        // 読み込めない場合も、探索方式で走れるようにする
+        const panoChain = await loadPanoChain(selectedRouteId).catch(
+          (error: Error) => {
+            console.warn(error.message);
+            return null;
+          }
+        );
         if (cancelled) return;
         const chainEntries =
           panoChain && !isChainStale(panoChain, route)
@@ -884,30 +915,16 @@ export default function App() {
           svContainer,
           route,
           startDistance,
-          (savedDistance, position, options) => {
+          (panoDistance, position, options) => {
             if (options?.billed) {
               setMonthlyStreetViewUsage(recordStreetViewUsage());
             }
-            if (options?.syncDistance) {
-              const syncedPoint = getPointAtDistance(route, savedDistance);
-              distanceRef.current = savedDistance;
-              setHud((currentHud) => ({
-                ...currentHud,
-                distanceM: savedDistance,
-                elevation: syncedPoint.elevation,
-                grade: syncedPoint.grade,
-                panoCount:
-                  controllerRef.current?.panoStepCount ??
-                  currentHud.panoCount,
-              }));
-            }
-            saveRouteProgress(selectedRouteId, savedDistance);
             if (
-              options?.syncDistance ||
-              savedDistance - lastAddressDistanceM >=
+              options?.initial ||
+              panoDistance - lastAddressDistanceM >=
                 ADDRESS_UPDATE_INTERVAL_METERS
             ) {
-              lastAddressDistanceM = savedDistance;
+              lastAddressDistanceM = panoDistance;
               void updateCurrentArea(position);
             }
           },
@@ -953,7 +970,19 @@ export default function App() {
 
   // センサー＋走行ループ
   useEffect(() => {
-    if (!route) return;
+    if (!route || !selectedRouteId) return;
+    const recorder = new RideProgressRecorder(
+      selectedRouteId,
+      totalDistance(route)
+    );
+    recorderRef.current = recorder;
+    const saveWhenHidden = () => {
+      if (document.visibilityState === "hidden") recorder.flush();
+    };
+    const saveOnLeave = () => recorder.flush();
+    document.addEventListener("visibilitychange", saveWhenHidden);
+    window.addEventListener("pagehide", saveOnLeave);
+
     const keyboard = new KeyboardSensor();
     keyboard.onReset = () => {
       setResetConfirmationOpen(true);
@@ -978,6 +1007,7 @@ export default function App() {
         routeDistanceMeters
       );
       const p: RoutePoint = getPointAtDistance(route, distanceRef.current);
+      recorder.update(distanceRef.current, speed > 0, t);
 
       const ctrl = controllerRef.current;
       ctrl?.setTarget(distanceRef.current);
@@ -996,6 +1026,11 @@ export default function App() {
 
     return () => {
       cancelAnimationFrame(rafId);
+      document.removeEventListener("visibilitychange", saveWhenHidden);
+      window.removeEventListener("pagehide", saveOnLeave);
+      // ループが最後に受け取った距離を保存する（ルート変更時はrefが先に0へ戻る）
+      recorder.flush();
+      recorderRef.current = null;
       keyboard.stop();
       keyboardRef.current = null;
       virtualRef.current?.stop();
@@ -1221,8 +1256,18 @@ export default function App() {
     selectRoute(customRoute.id);
   };
 
-  const removeCustomRoute = (routeId: string) => {
-    void deleteCustomRoute(routeId);
+  const removeCustomRoute = async (routeId: string) => {
+    try {
+      await deleteCustomRoute(routeId);
+    } catch (error) {
+      // 保存側に残っているので、一覧や進捗も消さない
+      setStorageError((error as Error).message);
+      return;
+    }
+    Promise.all([
+      deletePanoChain(routeId),
+      deletePanoChainSettings(routeId),
+    ]).catch((error: Error) => setStorageError(error.message));
     clearRouteProgress(routeId);
     const { [routeId]: _deletedTitle, ...nextTitles } = routeTitles;
     const { [routeId]: _deletedDescription, ...nextDescriptions } =
@@ -1257,12 +1302,22 @@ export default function App() {
       return;
     }
 
-    removeCustomRoute(routeId);
+    void removeCustomRoute(routeId);
   };
 
   const restoreBuiltInRoutes = () => {
     saveDeletedBuiltInRouteIds([]);
     setDeletedBuiltInRouteIds([]);
+  };
+
+  const retryLoadStorage = async () => {
+    setStorageError(null);
+    try {
+      setCustomRoutes(await loadCustomRoutes());
+      setPanoChains(await loadPanoChains());
+    } catch (error) {
+      setStorageError((error as Error).message);
+    }
   };
 
   const refreshLocalDataState = async () => {
@@ -1372,6 +1427,15 @@ export default function App() {
   };
 
   const returnToRouteSelection = () => {
+    if (
+      route &&
+      selectedRouteId &&
+      isGoalDistance(distanceRef.current, totalDistance(route))
+    ) {
+      // 完走は履歴に残っているので、次回は最初から走れるようにする
+      recorderRef.current?.reset();
+      clearRouteProgress(selectedRouteId);
+    }
     controllerRef.current?.destroy();
     controllerRef.current = null;
     serialRef.current?.stop();
@@ -1410,6 +1474,7 @@ export default function App() {
   const confirmReset = () => {
     if (!route) return;
     distanceRef.current = 0;
+    recorderRef.current?.reset();
     previousWaypointDistanceRef.current = 0;
     reachedWaypointIdsRef.current = new Set();
     clearWaypointArrivalTimer();
@@ -1440,6 +1505,14 @@ export default function App() {
         <div className="route-selection-panel">
           <p className="route-selection-kicker">BIKE STREET VIEW</p>
           <h1>走行するルートを選択</h1>
+          {storageError && (
+            <div className="storage-error" role="alert">
+              <p>{storageError}</p>
+              <button className="secondary-button" onClick={retryLoadStorage}>
+                再読み込み
+              </button>
+            </div>
+          )}
           <button
             className="create-route-button"
             onClick={() => setCreatingRoute(true)}
@@ -1450,7 +1523,7 @@ export default function App() {
             <div>
               <strong>Mac / Windows データ移行</strong>
               <p>
-                Routes APIで保存したルート、ルート名、説明、地点ラベルをJSONで引き継げます。
+                ルート名、説明、地点ラベル、進捗、完走履歴をJSONで引き継げます。作成したルート本体は含まれないため、.dataフォルダも移行先へコピーしてください。
               </p>
             </div>
             <div className="data-transfer-actions">
@@ -1484,7 +1557,7 @@ export default function App() {
                 routeId={option.id}
                 defaultTitle={option.title}
                 title={routeTitles[option.id] ?? option.title}
-                source={option.source}
+                source={withCompletionCount(option.source, option.id)}
                 defaultDescription={option.description}
                 description={
                   routeDescriptions[option.id] ?? option.description
@@ -1514,7 +1587,10 @@ export default function App() {
                 routeId={customRoute.id}
                 defaultTitle={customRoute.route.name}
                 title={routeTitles[customRoute.id] ?? customRoute.route.name}
-                source={`保存済み・${customRoute.routeType}`}
+                source={withCompletionCount(
+                  `保存済み・${customRoute.routeType}`,
+                  customRoute.id
+                )}
                 defaultDescription={defaultCustomRouteDescription(customRoute)}
                 description={
                   routeDescriptions[customRoute.id] ??
@@ -1590,8 +1666,7 @@ export default function App() {
   }
 
   const routeDistanceM = totalDistance(route);
-  const remainingDistanceM = Math.max(0, routeDistanceM - hud.distanceM);
-  const isGoalReached = remainingDistanceM <= GOAL_THRESHOLD_METERS;
+  const isGoalReached = isGoalDistance(hud.distanceM, routeDistanceM);
   const displaySpeedKmh = isGoalReached ? 0 : hud.speedKmh;
 
   return (

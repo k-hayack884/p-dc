@@ -3,8 +3,14 @@ import type {
   CreateGoogleRouteRequest,
   GoogleRoutesResult,
 } from "./googleRoutesLoader";
+import {
+  deleteLocalItem,
+  fetchLocalData,
+  putLocalItem,
+} from "./localDataApi";
 
 const API_PATH = "/api/custom-routes";
+const LABEL = "保存済みルート";
 /** ファイル永続化に移行する前、ポートごとに分離されていた保存先 */
 const LEGACY_STORAGE_KEY = "bike-streetview:custom-routes";
 
@@ -35,23 +41,11 @@ function isCustomRoute(value: unknown): value is CustomRoute {
 }
 
 async function fetchCustomRoutes(): Promise<CustomRoute[]> {
-  const response = await fetch(API_PATH);
-  if (!response.ok) return [];
-
-  try {
-    const routes = (await response.json()) as unknown;
-    return Array.isArray(routes) ? routes.filter(isCustomRoute) : [];
-  } catch {
-    return [];
+  const routes = await fetchLocalData(API_PATH, LABEL);
+  if (!Array.isArray(routes)) {
+    throw new Error(`${LABEL}の読み込みに失敗しました: 応答の形式が不正です`);
   }
-}
-
-async function persistCustomRoutes(routes: CustomRoute[]): Promise<void> {
-  await fetch(API_PATH, {
-    method: "PUT",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(routes),
-  });
+  return routes.filter(isCustomRoute);
 }
 
 function loadLegacyLocalStorageRoutes(): CustomRoute[] {
@@ -71,20 +65,29 @@ function loadLegacyLocalStorageRoutes(): CustomRoute[] {
  * 取得する。localStorageと違いオリジン（ポート）に依存しないため、
  * 起動ポートが変わっても同じデータを参照できる。
  *
- * サーバー側が空の場合、そのオリジンのlocalStorageに旧方式（ポートごとに
- * 分離）で保存されたルートが残っていないか確認し、あれば一度だけサーバー
- * 側へ移行する。移行後はlocalStorageの旧データを削除する。
+ * そのオリジンのlocalStorageに旧方式で保存されたルート（旧形式の移行データを
+ * 読み込んだ場合を含む）が残っていれば、サーバー側に無いものだけを移す。
+ * 旧データは、移した内容をサーバーから読み戻せたときだけ削除する。
  */
 export async function loadCustomRoutes(): Promise<CustomRoute[]> {
   const serverRoutes = await fetchCustomRoutes();
-  if (serverRoutes.length > 0) return serverRoutes;
-
   const legacyRoutes = loadLegacyLocalStorageRoutes();
   if (legacyRoutes.length === 0) return serverRoutes;
 
-  await persistCustomRoutes(legacyRoutes);
+  const serverIds = new Set(serverRoutes.map((route) => route.id));
+  // 追加したものが先頭に来るため、後ろから送って元の並びを保つ
+  for (const route of legacyRoutes.toReversed()) {
+    if (serverIds.has(route.id)) continue;
+    await putLocalItem(API_PATH, route.id, route, LABEL);
+  }
+
+  const migratedRoutes = await fetchCustomRoutes();
+  const migratedIds = new Set(migratedRoutes.map((route) => route.id));
+  if (!legacyRoutes.every((route) => migratedIds.has(route.id))) {
+    throw new Error("旧形式のルートを移行できませんでした。旧データは残しています");
+  }
   window.localStorage.removeItem(LEGACY_STORAGE_KEY);
-  return legacyRoutes;
+  return migratedRoutes;
 }
 
 export async function saveCustomRoute(
@@ -100,14 +103,10 @@ export async function saveCustomRoute(
     routeType: result.routeType,
     ...(panoSegments ? { panoSegments } : {}),
   };
-  const routes = [customRoute, ...(await fetchCustomRoutes())];
-  await persistCustomRoutes(routes);
+  await putLocalItem(API_PATH, customRoute.id, customRoute, LABEL);
   return customRoute;
 }
 
 export async function deleteCustomRoute(routeId: string): Promise<void> {
-  const routes = (await fetchCustomRoutes()).filter(
-    (route) => route.id !== routeId
-  );
-  await persistCustomRoutes(routes);
+  await deleteLocalItem(API_PATH, routeId, LABEL);
 }

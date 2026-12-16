@@ -42,16 +42,38 @@ const result = {
 };
 
 /** /api/custom-routesをファイルの代わりにメモリ上の配列で模擬する */
-function stubCustomRoutesApi(initial: unknown[] = []) {
-  let stored = initial;
-  vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
-    if (init?.method === "PUT") {
-      stored = JSON.parse(init.body as string);
-      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+function stubCustomRoutesApi(initial: Array<{ id: string }> = []) {
+  const api = { stored: initial, failGet: false, failWrite: false, writes: 0 };
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const fail = () =>
+      new Response(JSON.stringify({ error: "故障" }), { status: 500 });
+    if (!init?.method) {
+      return api.failGet ? fail() : new Response(JSON.stringify(api.stored));
     }
-    return new Response(JSON.stringify(stored), { status: 200 });
+    api.writes += 1;
+    if (api.failWrite) return fail();
+    const id = String(input).split("/").at(-1)!;
+    const rest = api.stored.filter((route) => route.id !== id);
+    api.stored =
+      init.method === "PUT"
+        ? [JSON.parse(init.body as string), ...rest]
+        : rest;
+    return new Response(JSON.stringify({ ok: true }));
   });
+  return api;
 }
+
+function legacyRoute(id: string) {
+  return {
+    id,
+    createdAt: "2026-01-01T00:00:00.000Z",
+    request,
+    route: result.route,
+    routeType: result.routeType,
+  };
+}
+
+const LEGACY_KEY = "bike-streetview:custom-routes";
 
 describe("customRoutes", () => {
   beforeEach(() => {
@@ -82,50 +104,65 @@ describe("customRoutes", () => {
     expect(await loadCustomRoutes()).toEqual([second]);
   });
 
-  it("壊れたレスポンスは無視する", async () => {
+  it("壊れたレスポンスは0件とみなさず例外にする", async () => {
     vi.spyOn(globalThis, "fetch").mockResolvedValue(
       new Response("{broken", { status: 200 })
     );
 
-    expect(await loadCustomRoutes()).toEqual([]);
+    await expect(loadCustomRoutes()).rejects.toThrow("読み込みに失敗");
   });
 
-  it("サーバーが空の場合、旧localStorageのルートを一度だけ移行する", async () => {
-    const legacyRoute = {
-      id: "custom-legacy-1",
-      createdAt: "2026-01-01T00:00:00.000Z",
-      request,
-      route: result.route,
-      routeType: result.routeType,
-    };
+  it("読み込みが失敗する状態で保存・削除しても既存ルートを消さない", async () => {
+    const api = stubCustomRoutesApi(["r1", "r2", "r3"].map(legacyRoute));
+    api.failGet = true;
+
+    await expect(loadCustomRoutes()).rejects.toThrow("故障");
+    const saved = await saveCustomRoute(request, result);
+    await deleteCustomRoute("r1");
+
+    expect(api.stored.map((route) => route.id)).toEqual([saved.id, "r2", "r3"]);
+  });
+
+  it("保存・削除の失敗を呼び出し側へ伝える", async () => {
+    const api = stubCustomRoutesApi([legacyRoute("r1")]);
+    api.failWrite = true;
+
+    await expect(saveCustomRoute(request, result)).rejects.toThrow("故障");
+    await expect(deleteCustomRoute("r1")).rejects.toThrow("故障");
+  });
+
+  it("旧localStorageのルートを並びを保って一度だけ移行する", async () => {
+    const api = stubCustomRoutesApi([legacyRoute("server")]);
     window.localStorage.setItem(
-      "bike-streetview:custom-routes",
-      JSON.stringify([legacyRoute])
+      LEGACY_KEY,
+      JSON.stringify(["old-1", "old-2", "server"].map(legacyRoute))
     );
-    let stored: unknown[] = [];
-    const fetchMock = vi
-      .spyOn(globalThis, "fetch")
-      .mockImplementation(async (_input, init) => {
-        if (init?.method === "PUT") {
-          stored = JSON.parse(init.body as string);
-          return new Response(JSON.stringify({ ok: true }), { status: 200 });
-        }
-        return new Response(JSON.stringify(stored), { status: 200 });
-      });
 
     const routes = await loadCustomRoutes();
 
-    expect(routes).toEqual([legacyRoute]);
-    expect(stored).toEqual([legacyRoute]);
-    expect(window.localStorage.getItem("bike-streetview:custom-routes")).toBe(
-      null
-    );
+    expect(routes.map((route) => route.id)).toEqual([
+      "old-1",
+      "old-2",
+      "server",
+    ]);
+    expect(window.localStorage.getItem(LEGACY_KEY)).toBeNull();
+    expect(api.writes).toBe(2);
+    await loadCustomRoutes();
+    expect(api.writes).toBe(2);
+  });
 
-    fetchMock.mockClear();
-    expect(await loadCustomRoutes()).toEqual([legacyRoute]);
-    expect(fetchMock).not.toHaveBeenCalledWith(
-      expect.anything(),
-      expect.objectContaining({ method: "PUT" })
+  it("移行の保存に失敗したら旧データを残し、次回やり直せる", async () => {
+    const api = stubCustomRoutesApi();
+    window.localStorage.setItem(
+      LEGACY_KEY,
+      JSON.stringify([legacyRoute("old")])
     );
+    api.failWrite = true;
+
+    await expect(loadCustomRoutes()).rejects.toThrow("故障");
+    expect(window.localStorage.getItem(LEGACY_KEY)).not.toBeNull();
+
+    api.failWrite = false;
+    expect(await loadCustomRoutes()).toEqual([legacyRoute("old")]);
   });
 });

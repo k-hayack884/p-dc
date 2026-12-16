@@ -53,6 +53,34 @@
   cursor: pointer;
 }
 
+.storage-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 16px;
+  padding: 12px 16px;
+  border: 1px solid rgba(248, 113, 113, 0.6);
+  border-radius: 16px;
+  background: rgba(127, 29, 29, 0.4);
+}
+
+.storage-error p {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.storage-error button {
+  flex-shrink: 0;
+  padding: 8px 14px;
+  border: 1px solid rgba(248, 113, 113, 0.6);
+  border-radius: 999px;
+  color: #fff;
+  background: transparent;
+  cursor: pointer;
+}
+
 .data-transfer-panel {
   display: grid;
   gap: 12px;

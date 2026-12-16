@@ -1,9 +1,15 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { loadEnv, type Plugin } from "vite";
 import { defineConfig } from "vitest/config";
 import react from "@vitejs/plugin-react";
+import {
+  createCollectionHandler,
+  listCollection,
+  readJsonBody,
+  recordCollection,
+  sendJson,
+} from "./server/localJsonStore";
 
 type ComputeRoutesResponse = {
   routes?: Array<{
@@ -303,24 +309,6 @@ function selectFewestTurnRoute(
     }
     return best;
   });
-}
-
-function sendJson(
-  response: ServerResponse,
-  statusCode: number,
-  body: unknown
-): void {
-  response.statusCode = statusCode;
-  response.setHeader("Content-Type", "application/json; charset=utf-8");
-  response.end(JSON.stringify(body));
-}
-
-async function readJsonBody(request: IncomingMessage): Promise<unknown> {
-  const chunks: Buffer[] = [];
-  for await (const chunk of request) {
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-  }
-  return JSON.parse(Buffer.concat(chunks).toString("utf8"));
 }
 
 function waypointBody(waypoint: RouteWaypoint): unknown {
@@ -777,111 +765,30 @@ function routesApiPlugin(
   };
 }
 
-const CUSTOM_ROUTES_FILE = join(process.cwd(), ".data", "custom-routes.json");
-
-function readCustomRoutesFile(): unknown[] {
-  if (!existsSync(CUSTOM_ROUTES_FILE)) return [];
-  try {
-    const parsed = JSON.parse(readFileSync(CUSTOM_ROUTES_FILE, "utf8"));
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
-  }
-}
-
-function writeCustomRoutesFile(routes: unknown[]): void {
-  mkdirSync(dirname(CUSTOM_ROUTES_FILE), { recursive: true });
-  writeFileSync(CUSTOM_ROUTES_FILE, JSON.stringify(routes, null, 2));
-}
-
 /**
- * ルート作成データを開発サーバーのファイルシステムに永続化するAPI。
+ * アプリのデータを開発サーバーの .data/ に保存するAPI。
  * localStorageと違いオリジン（ポート）に依存しないため、5173/5175等
- * どのポートで起動しても同じ.data/custom-routes.jsonを共有できる。
+ * どのポートで起動しても同じデータを共有できる。
  */
-function customRoutesApiPlugin(): Plugin {
+function localDataApiPlugin(): Plugin {
+  const dataFile = (name: string) => join(process.cwd(), ".data", name);
   return {
-    name: "local-custom-routes-api",
+    name: "local-data-api",
     configureServer(server) {
       server.middlewares.use(
         "/api/custom-routes",
-        async (request: IncomingMessage, response: ServerResponse) => {
-          if (request.method === "GET") {
-            sendJson(response, 200, readCustomRoutesFile());
-            return;
-          }
-
-          if (request.method === "PUT") {
-            try {
-              const body = await readJsonBody(request);
-              if (!Array.isArray(body)) {
-                sendJson(response, 400, { error: "配列で送信してください" });
-                return;
-              }
-              writeCustomRoutesFile(body);
-              sendJson(response, 200, { ok: true });
-            } catch (error) {
-              sendJson(response, 400, {
-                error: `リクエストJSONが不正です: ${(error as Error).message}`,
-              });
-            }
-            return;
-          }
-
-          sendJson(response, 405, { error: "Method not allowed" });
-        }
+        createCollectionHandler(dataFile("custom-routes.json"), listCollection)
       );
-    },
-  };
-}
-
-/**
- * { [routeId]: 値 } 形式のJSONを .data/ 配下のファイルに永続化するAPI。
- * パノラマ列（pano-chains）と区間の設定（pano-chain-settings）で使う。
- */
-function jsonObjectFileApiPlugin(apiPath: string, fileName: string): Plugin {
-  const file = join(process.cwd(), ".data", fileName);
-  return {
-    name: `local-json-object-api:${fileName}`,
-    configureServer(server) {
       server.middlewares.use(
-        apiPath,
-        async (request: IncomingMessage, response: ServerResponse) => {
-          if (request.method === "GET") {
-            let body: unknown = {};
-            if (existsSync(file)) {
-              try {
-                body = JSON.parse(readFileSync(file, "utf8"));
-              } catch {
-                body = {};
-              }
-            }
-            sendJson(response, 200, body);
-            return;
-          }
-
-          if (request.method === "PUT") {
-            try {
-              const body = await readJsonBody(request);
-              if (!body || typeof body !== "object" || Array.isArray(body)) {
-                sendJson(response, 400, {
-                  error: "ルートIDをキーにしたオブジェクトで送信してください",
-                });
-                return;
-              }
-              mkdirSync(dirname(file), { recursive: true });
-              writeFileSync(file, JSON.stringify(body));
-              sendJson(response, 200, { ok: true });
-            } catch (error) {
-              sendJson(response, 400, {
-                error: `リクエストJSONが不正です: ${(error as Error).message}`,
-              });
-            }
-            return;
-          }
-
-          sendJson(response, 405, { error: "Method not allowed" });
-        }
+        "/api/pano-chains",
+        createCollectionHandler(dataFile("pano-chains.json"), recordCollection)
+      );
+      server.middlewares.use(
+        "/api/pano-chain-settings",
+        createCollectionHandler(
+          dataFile("pano-chain-settings.json"),
+          recordCollection
+        )
       );
     },
   };
@@ -903,9 +810,7 @@ export default defineConfig(({ mode }) => {
         elevationApiKey,
         !routesApiKey && Boolean(fallbackMapsApiKey)
       ),
-      customRoutesApiPlugin(),
-      jsonObjectFileApiPlugin("/api/pano-chains", "pano-chains.json"),
-      jsonObjectFileApiPlugin("/api/pano-chain-settings", "pano-chain-settings.json"),
+      localDataApiPlugin(),
     ],
     test: {
       environment: "jsdom",
