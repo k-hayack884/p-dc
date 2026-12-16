@@ -942,7 +942,10 @@ export default function App() {
             }
           },
           chainEntries,
-          panoChain?.ranges
+          panoChain?.ranges,
+          panoChain
+            ? { panos: panoChain.excluded, spots: panoChain.excludedSpots }
+            : undefined
         );
         controller.setMotionMode(motionModeRef.current);
         controllerRef.current = controller;

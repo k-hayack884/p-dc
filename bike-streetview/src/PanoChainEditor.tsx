@@ -179,7 +179,13 @@ export function PanoChainEditor({
           signal: abort.signal,
         });
         if (abort.signal.aborted) return;
-        setChain(built);
+        setChain({
+          ...built,
+          // 除外をリセットしたときは、控えた場所も消す
+          excludedSpots: chain?.excludedSpots?.filter((spot) =>
+            excluded.includes(spot.pano)
+          ),
+        });
         setMarked(new Set());
         setDirty(true);
         setIndex(Math.min(Math.max(keepCount - 1, 0), built.entries.length - 1));

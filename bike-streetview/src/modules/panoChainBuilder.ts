@@ -1,3 +1,4 @@
+import { LookupCache, retryOnce } from "./lookupCache";
 import type { Route } from "../types";
 import {
   removeShortExcursions,
@@ -13,9 +14,12 @@ import {
   distanceBetweenMeters,
   hasIndoorDescription,
   headingDelta,
+  isAroundTurn,
   isCapturedAlong,
   isOfficialPano,
+  isOutdoorSearchHit,
   locationDescription,
+  maxStepOffset,
   normalizeHeading,
   projectOntoRoute,
 } from "./streetViewController";
@@ -29,8 +33,6 @@ import {
  * 運営者の確認対象にする。メタデータ取得（StreetViewService）のみで無課金。
  */
 
-/** リンク先がルート線からこの距離を超えたら採用しない [m] */
-const MAX_OFF_ROUTE_METERS = 8;
 /** 乗り継ぎ（近傍検索）先のルート線からの許容ずれ [m] */
 const MAX_SEARCH_OFF_ROUTE_METERS = 12;
 /** 1歩でのルートに対する左右位置の最大変化 [m]（並走する別の撮影列への乗り移り防止） */
@@ -43,11 +45,11 @@ const MAX_MOVE_BEARING_DELTA_DEGREES = 60;
 const MIN_PROGRESS_METERS = 1;
 /** 進行方向を求めるときのルート先読み距離 [m] */
 const ROUTE_LOOKAHEAD_METERS = 15;
+/** 曲がり角の前後で追加で試す先読み距離 [m]（近くの点だけ見ると曲がった先が方向違いになる） */
+const TURN_LOOKAHEAD_METERS = [20, 30];
 /** ルート終端からこの距離以内に入ったら完成とする [m] */
 const END_MARGIN_METERS = 15;
 const METERS_PER_DEGREE_LAT = 111_320;
-/** 屋外検証の探索半径 [m]（候補位置のOUTDOOR検索で自分自身が返るか） */
-const OUTDOOR_VERIFY_RADIUS_METERS = 10;
 /** 乗り継ぎ先を探す前方オフセット [m]（近い順に試し、最初に見つかった距離で決める） */
 const SEARCH_OFFSETS_METERS = [10, 20, 30, 45, 60, 80, 100, 130, 160, 200];
 /**
@@ -193,8 +195,8 @@ function compareCandidates(a: Candidate, b: Candidate): number {
 
 export class PanoChainBuilder {
   private service: PanoMetadataService;
-  private metaCache = new Map<string, PanoMeta | null>();
-  private outdoorCache = new Map<string, boolean>();
+  private metaCache = new LookupCache<PanoMeta | null>();
+  private outdoorCache = new LookupCache<boolean>();
 
   constructor(service: PanoMetadataService) {
     this.service = service;
@@ -267,8 +269,11 @@ export class PanoChainBuilder {
 
         let from = last;
         if (!next) {
-          // 降り口などへ離れていった末尾を取り消してから乗り継ぐ
-          const keep = this.backtrackDrift(entries, minKeep);
+          // 降り口などへ離れていった末尾を取り消してから乗り継ぐ。
+          // 曲がり角では左右位置が自然にずれるので、交差点の画像を消さないよう行わない
+          const keep = isAroundTurn(route, last.distanceM)
+            ? entries.length
+            : this.backtrackDrift(entries, minKeep);
           if (keep < entries.length) {
             entries.splice(keep);
             from = entries[entries.length - 1];
@@ -412,13 +417,41 @@ export class PanoChainBuilder {
     }
 
     const projection = projectOntoRoute(route, meta.position, fromEntry.distanceM);
-    if (projection.offsetM > MAX_OFF_ROUTE_METERS) return null;
-    if (Math.abs(projection.sideM - fromEntry.sideM) > MAX_LATERAL_SHIFT_METERS) {
+    if (
+      projection.offsetM >
+      maxStepOffset(route, meta.captureHeading, projection.distanceM)
+    ) {
+      return null;
+    }
+    const atTurn = isAroundTurn(route, fromEntry.distanceM);
+    // 曲がり角でルート線に近づく移動は、離れた車線から戻る動きなので許す。
+    // 離れる向きまで許すと、曲がった直後に歩道の撮影列へ入る（大江橋の先で実測）
+    const returning = atTurn && projection.offsetM < Math.abs(fromEntry.sideM);
+    if (
+      !returning &&
+      Math.abs(projection.sideM - fromEntry.sideM) > MAX_LATERAL_SHIFT_METERS
+    ) {
       return null;
     }
 
-    const desiredHeading = this.routeHeadingAhead(route, from.position, fromEntry.distanceM);
     const moveBearing = bearingBetween(from.position, meta.position);
+    let desiredHeading = this.routeHeadingAhead(
+      route,
+      from.position,
+      fromEntry.distanceM,
+      ROUTE_LOOKAHEAD_METERS
+    );
+    for (const lookaheadM of atTurn ? TURN_LOOKAHEAD_METERS : []) {
+      if (headingDelta(moveBearing, desiredHeading) <= MAX_MOVE_BEARING_DELTA_DEGREES) {
+        break;
+      }
+      desiredHeading = this.routeHeadingAhead(
+        route,
+        from.position,
+        fromEntry.distanceM,
+        lookaheadM
+      );
+    }
     const bearingDelta = headingDelta(moveBearing, desiredHeading);
     const progress = projection.distanceM - fromEntry.distanceM;
     // 前進する候補だけ方位を確認する（交差点中央など前進しない経由候補は別扱い）
@@ -594,7 +627,17 @@ export class PanoChainBuilder {
   ): PanoChainEntry {
     const flags: PanoChainFlag[] = [];
     if (previous && source === "search") flags.push("gap");
-    if (previous && Math.abs(candidate.sideM - previous.sideM) > FLAG_SIDE_JUMP_METERS) {
+    // 曲がり角では基準のルート線が切り替わり、左右位置が自然に変わる。印を付けると
+    // 寄り道の除去（removeShortExcursions）が角の画像を別の道とみなして消してしまう
+    const turning =
+      previous !== null &&
+      source === "link" &&
+      isAroundTurn(route, previous.distanceM);
+    if (
+      previous &&
+      !turning &&
+      Math.abs(candidate.sideM - previous.sideM) > FLAG_SIDE_JUMP_METERS
+    ) {
       flags.push("sideJump");
     }
     if (Math.abs(candidate.sideM) > FLAG_FAR_FROM_ROUTE_METERS) {
@@ -621,11 +664,12 @@ export class PanoChainBuilder {
   private routeHeadingAhead(
     route: Route,
     position: google.maps.LatLngLiteral,
-    distanceM: number
+    distanceM: number,
+    lookaheadM: number
   ): number {
     const ahead = getPointAtDistance(
       route,
-      Math.min(distanceM + ROUTE_LOOKAHEAD_METERS, totalDistance(route))
+      Math.min(distanceM + lookaheadM, totalDistance(route))
     );
     if (distanceBetweenMeters(position, ahead) < 1) {
       return normalizeHeading(ahead.heading);
@@ -638,10 +682,13 @@ export class PanoChainBuilder {
     if (cached !== undefined) return cached;
     let meta: PanoMeta | null;
     try {
-      const { data } = await this.service.getPanorama({ pano: panoId });
+      const { data } = await retryOnce(() =>
+        this.service.getPanorama({ pano: panoId })
+      );
       meta = toMeta(panoId, data);
-    } catch {
-      meta = null;
+    } catch (error) {
+      this.metaCache.setFailure(panoId, null, error);
+      return null;
     }
     this.metaCache.set(panoId, meta);
     return meta;
@@ -679,15 +726,17 @@ export class PanoChainBuilder {
     radius: number
   ): Promise<PanoMeta | null> {
     try {
-      const { data } = await this.service.getPanorama({
-        location,
-        radius,
-        source: google.maps.StreetViewSource.OUTDOOR,
-      });
+      const { data } = await retryOnce(() =>
+        this.service.getPanorama({
+          location,
+          radius,
+          source: google.maps.StreetViewSource.OUTDOOR,
+        })
+      );
       const pano = data.location?.pano;
       if (!pano) return null;
       const meta = toMeta(pano, data);
-      if (meta && !this.metaCache.has(pano)) this.metaCache.set(pano, meta);
+      if (meta && !this.metaCache.get(pano)) this.metaCache.set(pano, meta);
       return meta;
     } catch {
       return null;
@@ -700,14 +749,14 @@ export class PanoChainBuilder {
     if (cached !== undefined) return cached;
     let outdoor: boolean;
     try {
-      const { data } = await this.service.getPanorama({
-        location: meta.position,
-        radius: OUTDOOR_VERIFY_RADIUS_METERS,
-        source: google.maps.StreetViewSource.OUTDOOR,
-      });
-      outdoor = data.location?.pano === meta.pano;
-    } catch {
-      outdoor = false;
+      outdoor = await isOutdoorSearchHit(
+        (request) => retryOnce(() => this.service.getPanorama(request)),
+        meta.pano,
+        meta.position
+      );
+    } catch (error) {
+      this.outdoorCache.setFailure(meta.pano, false, error);
+      return false;
     }
     this.outdoorCache.set(meta.pano, outdoor);
     return outdoor;

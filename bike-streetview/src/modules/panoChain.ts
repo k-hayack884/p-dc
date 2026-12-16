@@ -40,6 +40,13 @@ export type PanoChainEntry = {
   flags: PanoChainFlag[];
 };
 
+/** 除外した画像のあった場所。IDが変わっても同じ場所を避けるために控える */
+export type PanoChainExcludedSpot = {
+  pano: string;
+  distanceM: number;
+  sideM: number;
+};
+
 export type PanoChain = {
   version: 1;
   routeId: string;
@@ -51,6 +58,8 @@ export type PanoChain = {
   entries: PanoChainEntry[];
   /** 運営者が除外したパノラマID */
   excluded: string[];
+  /** 除外した画像のあった場所（この項目ができる前に除外したものは含まない） */
+  excludedSpots?: PanoChainExcludedSpot[];
   /**
    * パノラマ列を作った距離範囲（省略時はルート全体）。
    * 範囲外は走行中の探索方式で走る

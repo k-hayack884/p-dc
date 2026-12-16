@@ -77,6 +77,12 @@ export async function repairPanoChain({
   signal,
 }: RepairOptions): Promise<PanoChain> {
   const excluded = [...new Set([...chain.excluded, ...marked])];
+  const excludedSpots = [
+    ...(chain.excludedSpots ?? []).filter((spot) => !marked.has(spot.pano)),
+    ...chain.entries
+      .filter((entry) => marked.has(entry.pano))
+      .map(({ pano, distanceM, sideM }) => ({ pano, distanceM, sideM })),
+  ];
   const sections = groupMarkedSections(chain.entries, marked);
   const routeDistanceM = totalDistance(route);
   let entries = chain.entries;
@@ -134,5 +140,6 @@ export async function repairPanoChain({
     // つなぎ直した結果にも、短い寄り道が残っていれば取り除く
     entries: removeShortExcursions(entries).entries,
     excluded,
+    excludedSpots,
   };
 }

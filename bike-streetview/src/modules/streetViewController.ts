@@ -1,7 +1,12 @@
 import type { Route } from "../types";
 import { getPointAtDistance } from "./routeSampler";
 import { totalDistance } from "./routeLoader";
-import { findChainIndexAtDistance, type PanoChainEntry } from "./panoChain";
+import {
+  findChainIndexAtDistance,
+  type PanoChainEntry,
+  type PanoChainExcludedSpot,
+} from "./panoChain";
+import { LookupCache } from "./lookupCache";
 import type { PanoChainRange } from "./panoChainSegments";
 
 /** パノラマ列の範囲と、その範囲に含まれるエントリの添字 */
@@ -59,6 +64,22 @@ const SIDE_LANE_OFFSET_METERS = 5;
 const SIDE_LANE_MIN_GAIN_METERS = 3;
 /** ルートの近くの画像を探す半径と、リンク先との前後差の上限 [m] */
 const SIDE_LANE_SEARCH_RADIUS_METERS = 15;
+/**
+ * パノラマ列の画像が表示できないとき、次の画像に届くのを待つ距離 [m]。
+ * これより遅れたら通常の探索に切り替える
+ */
+const CHAIN_MISSING_WAIT_METERS = 30;
+/** 探索方式から列へ戻るとき、現在地よりどれだけ先の画像まで使ってよいか [m] */
+const CHAIN_REENTRY_AHEAD_METERS = 15;
+/** なくなった画像の代わりを探す半径 [m] */
+const CHAIN_REPLACEMENT_RADIUS_METERS = 10;
+/** 代わりの画像と記録した位置の左右差の上限 [m]（別の道へ移らないため） */
+const CHAIN_REPLACEMENT_MAX_SIDE_DELTA_METERS = 3;
+/** 除外した画像と同じ場所とみなす前後差・左右差 [m] */
+const EXCLUDED_SPOT_ALONG_METERS = 5;
+const EXCLUDED_SPOT_SIDE_METERS = 2;
+/** パノラマ列の最後の画像からこの距離を過ぎたら通常の探索で進む [m] */
+const CHAIN_END_MARGIN_METERS = 25;
 /** 終点までこの距離以内のパノラマには「先へ進めるリンク」を求めない [m] */
 const ROUTE_END_MARGIN_METERS = 25;
 /** 再同期先パノラマのルートからの許容ずれ [m] */
@@ -110,12 +131,6 @@ const INDOOR_DESCRIPTION_PATTERN =
  * 超える候補は反対車線・一方通行の逆方向で撮影された可能性が高いため後回しにする
  */
 const CAPTURE_HEADING_MAX_DELTA_DEGREES = 90;
-/**
- * まとめ移動で途中のパノラマを順に表示する間隔 [ms]。
- * 隣接していないパノラマへ直接setPanoすると移動アニメーションにならず暗転するため、
- * 途中を短い間隔で辿って移動感を保つ
- */
-const HOP_PLAYTHROUGH_INTERVAL_MS = 250;
 /** 再同期候補の左右位置の基準に使う直近の表示ステップ数 */
 const RECENT_SIDE_SAMPLES = 5;
 /** 移動後の視線: パノラマ位置からこの距離先のルート上の点を向く [m] */
@@ -141,6 +156,12 @@ const OUTDOOR_VERIFY_RADIUS_METERS = 10;
 const MIN_FORWARD_PROGRESS_METERS = 2;
 /** 1回のadvanceで行う表示更新の最大回数（フレーム間の暴走防止） */
 const MAX_STEPS_PER_ADVANCE = 3;
+/**
+ * 画像の切り替えをあける最短の間隔 [ms]。
+ * Street Viewの移動アニメーション（約500ms）の途中で次の画像を指定すると、
+ * 完了時にStreet View側が古い画像へ戻してしまう（実測。150〜400ms間隔で発生）
+ */
+const PANO_SWITCH_INTERVAL_MS = 600;
 /** setPano後のリンク更新待ちタイムアウト [ms] */
 const PANO_CHANGE_TIMEOUT_MS = 3000;
 /** 視線方向の補間時間 [ms] */
@@ -200,7 +221,11 @@ export type StepRejectReason =
   | "indoorName"
   | "indoor"
   | "dateChange"
-  | "noForwardLink";
+  | "noForwardLink"
+  /** パノラマ列の画像がなくなっていた */
+  | "missing"
+  /** 運営者が除外した画像 */
+  | "excluded";
 
 /** 診断ログ1件（?debug=1 の検証用） */
 export type StreetViewDiagnosticEntry = {
@@ -487,7 +512,58 @@ export function isAroundTurn(route: Route, distanceM: number): boolean {
   );
 }
 
+/**
+ * 画像が屋外のものか。屋外だけを対象にした検索で、その画像自身が返れば屋外とみなす。
+ * 既定の検索（最も近い1枚）は、交差点のように画像が密集した場所で隣の画像を返すことが
+ * ある（御堂筋の交差点で実測）。その場合だけ、最適な1枚を返す検索でも確かめる
+ */
+export async function isOutdoorSearchHit(
+  search: (
+    request: google.maps.StreetViewLocationRequest
+  ) => Promise<{ data: google.maps.StreetViewPanoramaData }>,
+  panoId: string,
+  position: google.maps.LatLngLiteral
+): Promise<boolean> {
+  const request: google.maps.StreetViewLocationRequest = {
+    location: position,
+    radius: OUTDOOR_VERIFY_RADIUS_METERS,
+    source: google.maps.StreetViewSource.OUTDOOR,
+  };
+  const nearest = await search(request);
+  if (nearest.data.location?.pano === panoId) return true;
+  const best = await search({
+    ...request,
+    preference: google.maps.StreetViewPreference.BEST,
+  });
+  return best.data.location?.pano === panoId;
+}
+
+/**
+ * リンク先のルートからの許容ずれ [m]。撮影の向きがルートと合うかどうかで変える。
+ * 走行中の探索とパノラマ列の作成で同じ基準を使う
+ */
+export function maxStepOffset(
+  route: Route,
+  captureHeading: number | undefined,
+  distanceM: number
+): number {
+  if (captureHeading === undefined) return STEP_OFF_ROUTE_METERS;
+  const routeHeading = getPointAtDistance(route, distanceM).heading;
+  // 逆向きに撮影された離れた列は対向車線。一度入ると長く走り続けるため、早めに切る
+  if (!isCapturedAlong(captureHeading, routeHeading)) {
+    return MAX_LATERAL_SHIFT_METERS;
+  }
+  return isAroundTurn(route, distanceM) &&
+    headingDelta(captureHeading, routeHeading) <=
+      TURN_LANE_CAPTURE_MAX_DELTA_DEGREES
+    ? TURN_STEP_OFF_ROUTE_METERS
+    : STEP_OFF_ROUTE_METERS;
+}
+
 export class StreetViewController {
+  /** 画像の切り替えをあける最短の間隔 [ms]（テストでは短くする） */
+  static panoSwitchIntervalMs = PANO_SWITCH_INTERVAL_MS;
+  private lastPanoSwitchAt = Number.NEGATIVE_INFINITY;
   private route: Route;
   private panorama: google.maps.StreetViewPanorama;
   private svService: google.maps.StreetViewService;
@@ -498,8 +574,8 @@ export class StreetViewController {
   private generation = 0;
   private headingAnimation: number | null = null;
   private resyncBlockedUntilDistance = Number.NEGATIVE_INFINITY;
-  private metadataCache = new Map<string, PanoMetadata | null>();
-  private outdoorVerifyCache = new Map<string, boolean>();
+  private metadataCache = new LookupCache<PanoMetadata | null>();
+  private outdoorVerifyCache = new LookupCache<boolean>();
   private motionMode: StreetViewMotionMode = "smooth";
   /** 表示中パノラマの撮影年月（撮影列が変わったかの判定用） */
   private currentImageDate: string | undefined;
@@ -511,6 +587,10 @@ export class StreetViewController {
   private chain: PanoChainEntry[] | null = null;
   /** 表示中のパノラマ列の添字 */
   private chainIndex = 0;
+  /** 画像がなくなっていたエントリの代わり（代わりもなければnull） */
+  private chainReplacements = new LookupCache<PanoChainEntry | null>();
+  private excludedPanos: Set<string>;
+  private excludedSpots: PanoChainExcludedSpot[];
   /** パノラマ列の範囲（null ならルート全体がパノラマ列） */
   private rangeBounds: ChainRangeBound[] | null = null;
   /** 再生中の範囲（範囲外を探索方式で走っている間は null） */
@@ -530,8 +610,11 @@ export class StreetViewController {
     initialDistance = 0,
     onPanoramaChanged?: PanoramaChangedCallback,
     chain?: PanoChainEntry[] | null,
-    chainRanges?: PanoChainRange[] | null
+    chainRanges?: PanoChainRange[] | null,
+    excluded?: { panos: string[]; spots?: PanoChainExcludedSpot[] }
   ) {
+    this.excludedPanos = new Set(excluded?.panos ?? []);
+    this.excludedSpots = excluded?.spots ?? [];
     const start = getPointAtDistance(route, initialDistance);
     this.route = route;
     this.chain = chain && chain.length > 0 ? chain : null;
@@ -552,6 +635,19 @@ export class StreetViewController {
             : null;
         })
         .filter((bound): bound is ChainRangeBound => bound !== null);
+    } else if (this.chain) {
+      // 範囲の指定なし: ルートの先頭から最後の画像の少し先までを1つの範囲とみなす
+      const last = this.chain.length - 1;
+      this.rangeBounds = [
+        {
+          range: {
+            startM: 0,
+            endM: this.chain[last].distanceM + CHAIN_END_MARGIN_METERS,
+          },
+          first: 0,
+          last,
+        },
+      ];
     }
     this.targetDistance = initialDistance;
     this.panoDistance = initialDistance;
@@ -581,7 +677,7 @@ export class StreetViewController {
 
   /** いまパノラマ列を再生しているか（範囲外を探索方式で走っている間は false） */
   private get chainPlaying(): boolean {
-    return this.chain !== null && (this.rangeBounds === null || this.activeBound !== null);
+    return this.chain !== null && this.activeBound !== null;
   }
 
   private boundAt(distanceM: number): ChainRangeBound | null {
@@ -599,24 +695,25 @@ export class StreetViewController {
   ): Promise<boolean> {
     const chain = this.chain;
     if (!chain) return false;
-    let index = findChainIndexAtDistance(chain, initialDistance);
-    if (this.rangeBounds) {
-      // 範囲外から始まる場合は探索方式で始め、範囲に入ったらパノラマ列へ移る
-      const bound = this.boundAt(initialDistance);
-      this.activeBound = bound;
-      if (!bound) return this.initialize(initialDistance, generation);
-      index = Math.min(Math.max(index, bound.first), bound.last);
-    }
-    const entry = chain[index];
-    const moved = await this.setPanoAndWait(entry.pano);
+    // 範囲外から始まる場合は探索方式で始め、範囲に入ったらパノラマ列へ移る
+    const bound = this.boundAt(initialDistance);
+    if (!bound) return this.initialize(initialDistance, generation);
+    const index = Math.min(
+      Math.max(findChainIndexAtDistance(chain, initialDistance), bound.first),
+      bound.last
+    );
+    const entry = await this.resolveChainEntry(index);
     if (generation !== this.generation) return false;
-    if (!moved) {
-      // パノラマが削除・差し替えされた場合: 従来の探索方式で走れるようにする
-      this.chain = null;
+    const moved =
+      typeof entry === "object" && (await this.setPanoAndWait(entry.pano));
+    if (generation !== this.generation) return false;
+    if (typeof entry !== "object" || !moved) {
+      // 画像がなくなっている場合: 探索方式で始め、表示できる画像まで進んだら列へ移る
       return this.initialize(initialDistance, generation);
     }
 
     const position = { lat: entry.lat, lng: entry.lng };
+    this.activeBound = bound;
     this.chainIndex = index;
     this.panoDistance = entry.distanceM;
     this.cancelHeadingTween();
@@ -645,42 +742,52 @@ export class StreetViewController {
   ): Promise<"stepped" | "idle" | "live"> {
     const chain = this.chain;
     if (!chain) return "live";
-    if (!this.rangeBounds) {
-      return (await this.stepAlongChain(generation, chain.length - 1))
-        ? "stepped"
-        : "idle";
-    }
-
     const active = this.activeBound;
     if (active) {
       if (this.chainIndex < active.last) {
-        return (await this.stepAlongChain(generation, active.last))
-          ? "stepped"
-          : "idle";
+        const mode = await this.stepAlongChain(generation, active.last);
+        if (mode === "live" && generation === this.generation) this.leaveChain();
+        return mode;
       }
       if (this.targetDistance <= active.range.endM) return "idle";
-      // 範囲の終わり: ここから先は探索方式で走る（現在のパノラマのリンクから続ける）
-      const last = chain[this.chainIndex];
-      this.activeBound = null;
-      this.currentSideM = last.sideM;
-      this.currentImageDate = last.imageDate;
-      this.recentSides = [];
-      this.rememberSide(last.sideM);
+      // 範囲の終わり: ここから先は探索方式で走る
+      this.leaveChain();
       return "live";
     }
 
     const bound = this.boundAt(this.targetDistance);
     if (!bound) return "live";
 
-    // 範囲に入った: パノラマ列へ移る
-    const index = Math.min(
+    // 範囲に入った: パノラマ列へ移る。探索方式の画像は現在地より少し先にいることが
+    // 多いので、後ろへ戻らず、表示中の画像より先にある最初の画像へ移る
+    let index = Math.min(
       Math.max(findChainIndexAtDistance(chain, this.targetDistance), bound.first),
       bound.last
     );
-    const entry = chain[index];
+    while (
+      index < bound.last &&
+      chain[index].distanceM < this.panoDistance + MIN_FORWARD_PROGRESS_METERS
+    ) {
+      index += 1;
+    }
+    if (
+      index > bound.first &&
+      chain[index].distanceM > this.targetDistance + CHAIN_REENTRY_AHEAD_METERS
+    ) {
+      return "live";
+    }
+    const entry = await this.resolveChainEntry(index);
+    if (generation !== this.generation) return "idle";
+    if (typeof entry !== "object") return "live";
+    if (entry.distanceM < this.panoDistance + MIN_FORWARD_PROGRESS_METERS) {
+      return "live";
+    }
     const moved = await this.setPanoAndWait(entry.pano);
     if (generation !== this.generation) return "idle";
-    if (!moved) return "live";
+    if (!moved) {
+      this.metadataCache.setTemporary(entry.pano, null);
+      return "live";
+    }
 
     const position = { lat: entry.lat, lng: entry.lng };
     this.activeBound = bound;
@@ -702,44 +809,184 @@ export class StreetViewController {
     return "stepped";
   }
 
+  /** パノラマ列から離れ、現在のパノラマのリンクから探索方式で続ける */
+  private leaveChain(): void {
+    const current = this.chain && this.shownChainEntry(this.chainIndex);
+    this.activeBound = null;
+    if (!current) return;
+    this.currentSideM = current.sideM;
+    this.currentImageDate = current.imageDate;
+    this.recentSides = [];
+    this.rememberSide(current.sideM);
+  }
+
+  /** 列のエントリ。代わりの画像を表示した場合はそちらを返す */
+  private shownChainEntry(index: number): PanoChainEntry | null {
+    const entry = this.chain?.[index];
+    if (!entry) return null;
+    return this.chainReplacements.get(entry.pano) ?? entry;
+  }
+
+  /**
+   * 表示できるエントリを返す（無課金のメタデータで表示前に確かめる）。
+   * missing: 画像がなく、代わりもない / unknown: 通信失敗などで分からない
+   */
+  private async resolveChainEntry(
+    index: number
+  ): Promise<PanoChainEntry | "missing" | "unknown"> {
+    const entry = this.chain?.[index];
+    if (!entry) return "missing";
+    if (await this.getPanoMetadata(entry.pano)) return entry;
+    if (this.metadataCache.isTemporary(entry.pano)) return "unknown";
+
+    const cached = this.chainReplacements.get(entry.pano);
+    if (cached) return cached;
+    if (cached === null) {
+      return this.chainReplacements.isTemporary(entry.pano) ? "unknown" : "missing";
+    }
+    this.log({
+      kind: "reject",
+      pano: entry.pano,
+      distanceM: entry.distanceM,
+      sideM: entry.sideM,
+      reason: "missing",
+    });
+    try {
+      const replacement = await this.findChainReplacement(entry, index);
+      this.chainReplacements.set(entry.pano, replacement);
+      return replacement ?? "missing";
+    } catch (error) {
+      this.chainReplacements.setFailure(entry.pano, null, error);
+      return this.chainReplacements.isTemporary(entry.pano) ? "unknown" : "missing";
+    }
+  }
+
+  /**
+   * なくなった画像の代わりを、記録した位置のそばで探す。
+   * 撮り直しでIDだけ変わった画像を拾うためのもので、左右位置や向きが違う
+   * 画像（側道・反対車線）や、除外した場所の画像は使わない。
+   */
+  private async findChainReplacement(
+    entry: PanoChainEntry,
+    index: number
+  ): Promise<PanoChainEntry | null> {
+    const { data } = await this.svService.getPanorama({
+      location: { lat: entry.lat, lng: entry.lng },
+      radius: CHAIN_REPLACEMENT_RADIUS_METERS,
+      source: google.maps.StreetViewSource.OUTDOOR,
+    });
+    const pano = data.location?.pano;
+    const latLng = data.location?.latLng;
+    if (!pano || !latLng) return null;
+
+    const position = { lat: latLng.lat(), lng: latLng.lng() };
+    const description = locationDescription(data.location);
+    const projection = projectOntoRoute(this.route, position, entry.distanceM);
+    const routeHeading = getPointAtDistance(
+      this.route,
+      projection.distanceM
+    ).heading;
+    const previous = this.chain?.[index - 1];
+    const next = this.chain?.[index + 1];
+    if (
+      this.excludedPanos.has(pano) ||
+      this.isExcludedSpot(projection) ||
+      !isOfficialPano(pano, data.copyright) ||
+      hasIndoorDescription(description) ||
+      !isCapturedAlong(data.tiles?.centerHeading, routeHeading) ||
+      Math.abs(projection.sideM - entry.sideM) >
+        CHAIN_REPLACEMENT_MAX_SIDE_DELTA_METERS ||
+      // 前後の画像と並びが入れ替わるもの（前後の画像そのものを含む）は使わない
+      (previous && projection.distanceM <= previous.distanceM + 1) ||
+      (next && projection.distanceM >= next.distanceM - 1)
+    ) {
+      return null;
+    }
+    return {
+      ...entry,
+      pano,
+      ...position,
+      distanceM: projection.distanceM,
+      sideM: projection.sideM,
+      imageDate: data.imageDate,
+      description,
+      source: "search",
+    };
+  }
+
+  /** 運営者が除外した画像のあった場所か（IDが変わっても避けるため） */
+  private isExcludedSpot(projection: RouteProjection): boolean {
+    return this.excludedSpots.some(
+      (spot) =>
+        Math.abs(spot.distanceM - projection.distanceM) <=
+          EXCLUDED_SPOT_ALONG_METERS &&
+        Math.abs(spot.sideM - projection.sideM) <= EXCLUDED_SPOT_SIDE_METERS
+    );
+  }
+
   /**
    * パノラマ列を進める。なめらか: 1枚ずつ / まとめ: 直線は約50mぶんを
-   * 短い間隔で連続表示し、曲がり角付近は1枚ずつ。リンクの途切れ（乗り継ぎ）では一度止める。
+   * 連続表示し、曲がり角付近は1枚ずつ。リンクの途切れ（乗り継ぎ）では一度止める。
+   * 画像がなければ 代わりの画像 → 次の画像 → 探索方式（live）の順に切り替える。
    */
   private async stepAlongChain(
     generation: number,
     maxIndex: number
-  ): Promise<boolean> {
+  ): Promise<"stepped" | "idle" | "live"> {
     const chain = this.chain;
-    if (!chain) return false;
+    if (!chain) return "live";
     const targetIndex = Math.min(
       findChainIndexAtDistance(chain, this.targetDistance),
       maxIndex
     );
-    if (targetIndex <= this.chainIndex) return false;
+    // まだ次の画像に届いていない
+    if (targetIndex <= this.chainIndex) return "idle";
+    // 表示できる画像がない: 少しだけ次の画像を待ち、遅れすぎたら探索方式へ
+    const unavailable = () =>
+      this.targetDistance - this.panoDistance >= CHAIN_MISSING_WAIT_METERS
+        ? "live"
+        : "idle";
 
-    const current = chain[this.chainIndex];
+    let nextIndex = this.chainIndex + 1;
+    let destination: PanoChainEntry | null = null;
+    for (; nextIndex <= targetIndex; nextIndex += 1) {
+      const resolved = await this.resolveChainEntry(nextIndex);
+      if (generation !== this.generation) return "idle";
+      if (typeof resolved === "object") {
+        destination = resolved;
+        break;
+      }
+    }
+    if (!destination) return unavailable();
+
+    const current = this.shownChainEntry(this.chainIndex) ?? chain[this.chainIndex];
     const fineMode =
       this.motionMode === "smooth" || isNearTurn(this.route, current.distanceM);
-    let stopIndex = this.chainIndex + 1;
+    const path: Array<{ index: number; entry: PanoChainEntry }> = [
+      { index: nextIndex, entry: destination },
+    ];
     if (!fineMode) {
       // 乗り継ぎ（隣接しない）エントリの手前で区切り、そこは単独で移動する
       while (
-        stopIndex < targetIndex &&
-        chain[stopIndex + 1].source === "link" &&
-        chain[stopIndex].source === "link" &&
-        !isNearTurn(this.route, chain[stopIndex].distanceM)
+        path[path.length - 1].index < targetIndex &&
+        chain[path[path.length - 1].index + 1].source === "link" &&
+        destination.source === "link" &&
+        !isNearTurn(this.route, destination.distanceM)
       ) {
-        stopIndex += 1;
+        const index: number = path[path.length - 1].index + 1;
+        const resolved = await this.resolveChainEntry(index);
+        if (generation !== this.generation) return "idle";
+        if (typeof resolved !== "object" || resolved.source !== "link") break;
+        destination = resolved;
+        path.push({ index, entry: resolved });
       }
     }
 
-    const destination = chain[stopIndex];
-    const from = { lat: current.lat, lng: current.lng };
-    const to = { lat: destination.lat, lng: destination.lng };
-
     // 曲がってから進む: 視線を移動方向へ先に向け、横向きのまま進んで見えるのを防ぐ
-    const moveBearing = bearingBetween(from, to);
+    const moveBearing = bearingBetween(
+      { lat: current.lat, lng: current.lng },
+      { lat: destination.lat, lng: destination.lng }
+    );
     const pov = this.panorama.getPov?.();
     if (
       typeof pov?.heading === "number" &&
@@ -747,18 +994,19 @@ export class StreetViewController {
     ) {
       this.tweenHeading(moveBearing);
       await sleep(TURN_BEFORE_MOVE_WAIT_MS);
-      if (generation !== this.generation) return false;
+      if (generation !== this.generation) return "idle";
     }
 
-    for (let index = this.chainIndex + 1; index <= stopIndex; index += 1) {
-      const moved = await this.setPanoAndWait(chain[index].pano);
-      if (!moved || generation !== this.generation) return false;
-      this.chainIndex = index;
-      this.panoDistance = chain[index].distanceM;
-      if (index < stopIndex) {
-        await sleep(HOP_PLAYTHROUGH_INTERVAL_MS);
-        if (generation !== this.generation) return false;
+    for (const { index, entry } of path) {
+      const moved = await this.setPanoAndWait(entry.pano);
+      if (generation !== this.generation) return "idle";
+      if (!moved) {
+        // あるはずの画像が表示できない（通信失敗など）: 少し間を置いて試し直す
+        this.metadataCache.setTemporary(entry.pano, null);
+        return unavailable();
       }
+      this.chainIndex = index;
+      this.panoDistance = entry.distanceM;
     }
 
     this.panoStepCount += 1;
@@ -770,11 +1018,19 @@ export class StreetViewController {
       distanceM: destination.distanceM,
       sideM: destination.sideM,
     });
+    const position = { lat: destination.lat, lng: destination.lng };
     this.tweenHeading(
-      this.headingToRouteAhead(to, destination.distanceM, VIEW_LOOKAHEAD_METERS)
+      this.headingToRouteAhead(
+        position,
+        destination.distanceM,
+        VIEW_LOOKAHEAD_METERS
+      )
     );
-    this.onPanoramaChanged?.(destination.distanceM, to, {});
-    return true;
+    this.onPanoramaChanged?.(destination.distanceM, position, {});
+    // 次の画像の確認を先に済ませ、移動のたびに待たないようにする
+    const upcoming = chain[this.chainIndex + 1];
+    if (upcoming) void this.getPanoMetadata(upcoming.pano);
+    return "stepped";
   }
 
   private async initialize(
@@ -920,6 +1176,7 @@ export class StreetViewController {
     | { ok: true; metadata: PanoMetadata; projection: RouteProjection }
     | { ok: false; reason: StepRejectReason }
   > {
+    if (this.excludedPanos.has(link.pano)) return { ok: false, reason: "excluded" };
     const metadata = await this.getPanoMetadata(link.pano);
     if (!metadata) return { ok: false, reason: "metadata" };
 
@@ -948,7 +1205,7 @@ export class StreetViewController {
       metadata.position,
       from.distanceM
     );
-    if (projection.offsetM > this.maxStepOffset(metadata, projection)) {
+    if (projection.offsetM > maxStepOffset(this.route, metadata.captureHeading, projection.distanceM)) {
       return { ok: false, reason: "offRoute" };
     }
     // 5. 並走する別の撮影列（反対車線・高架/高架下）へ横に乗り移らない。
@@ -975,27 +1232,6 @@ export class StreetViewController {
     if (!outdoor) return { ok: false, reason: "indoor" };
 
     return { ok: true, metadata, projection };
-  }
-
-  /** ルートからの許容ずれ。撮影の向きがルートと合うかどうかで変える */
-  private maxStepOffset(
-    metadata: PanoMetadata,
-    projection: RouteProjection
-  ): number {
-    if (metadata.captureHeading === undefined) return STEP_OFF_ROUTE_METERS;
-    const routeHeading = getPointAtDistance(
-      this.route,
-      projection.distanceM
-    ).heading;
-    // 逆向きに撮影された離れた列は対向車線。一度入ると長く走り続けるため、早めに切る
-    if (!isCapturedAlong(metadata.captureHeading, routeHeading)) {
-      return MAX_LATERAL_SHIFT_METERS;
-    }
-    return isAroundTurn(this.route, projection.distanceM) &&
-      headingDelta(metadata.captureHeading, routeHeading) <=
-        TURN_LANE_CAPTURE_MAX_DELTA_DEGREES
-      ? TURN_STEP_OFF_ROUTE_METERS
-      : STEP_OFF_ROUTE_METERS;
   }
 
   /**
@@ -1217,12 +1453,10 @@ export class StreetViewController {
       if (generation !== this.generation) return false;
     }
 
-    // まとめ移動: 途中のパノラマを短い間隔で順に表示し、暗転ではなく移動アニメーションで進む
+    // まとめ移動: 途中のパノラマを順に表示し、暗転ではなく移動アニメーションで進む
     for (const pano of path.slice(0, -1)) {
       const passed = await this.setPanoAndWait(pano);
       if (!passed || generation !== this.generation) return false;
-      await sleep(HOP_PLAYTHROUGH_INTERVAL_MS);
-      if (generation !== this.generation) return false;
     }
     const moved = await this.setPanoAndWait(candidate.pano);
     if (!moved || generation !== this.generation) return false;
@@ -1329,6 +1563,7 @@ export class StreetViewController {
       projection.distanceM
     ).heading;
     if (
+      this.excludedPanos.has(pano) ||
       !isOfficialPano(pano, metadata.copyright) ||
       hasIndoorDescription(metadata.description) ||
       projection.offsetM > offsetM - SIDE_LANE_MIN_GAIN_METERS ||
@@ -1437,16 +1672,16 @@ export class StreetViewController {
     const cached = this.outdoorVerifyCache.get(panoId);
     if (cached !== undefined) return cached;
 
-    let outdoor = false;
+    let outdoor: boolean;
     try {
-      const { data } = await this.svService.getPanorama({
-        location: position,
-        radius: OUTDOOR_VERIFY_RADIUS_METERS,
-        source: google.maps.StreetViewSource.OUTDOOR,
-      });
-      outdoor = data.location?.pano === panoId;
-    } catch {
-      outdoor = false;
+      outdoor = await isOutdoorSearchHit(
+        (request) => this.svService.getPanorama(request),
+        panoId,
+        position
+      );
+    } catch (error) {
+      this.outdoorVerifyCache.setFailure(panoId, false, error);
+      return false;
     }
 
     this.outdoorVerifyCache.set(panoId, outdoor);
@@ -1472,16 +1707,36 @@ export class StreetViewController {
           captureHeading: data.tiles?.centerHeading,
         };
       }
-    } catch {
-      metadata = null;
+    } catch (error) {
+      this.metadataCache.setFailure(panoId, null, error);
+      return null;
     }
 
     this.metadataCache.set(panoId, metadata);
     return metadata;
   }
 
+  /** 前の移動アニメーションが終わるまで待つ */
+  private async waitForTransition(): Promise<void> {
+    const remainingMs =
+      this.lastPanoSwitchAt +
+      StreetViewController.panoSwitchIntervalMs -
+      performance.now();
+    if (remainingMs > 0) await sleep(remainingMs);
+  }
+
   /** setPanoし、リンク情報の更新（links_changed）を待つ */
-  private setPanoAndWait(panoId: string): Promise<boolean> {
+  private async setPanoAndWait(panoId: string): Promise<boolean> {
+    // すでに表示中の画像を指定しても links_changed は来ない
+    if (
+      this.panorama.getPano?.() === panoId &&
+      this.panorama.getStatus?.() === "OK"
+    ) {
+      return true;
+    }
+    const generation = this.generation;
+    await this.waitForTransition();
+    if (generation !== this.generation) return false;
     return new Promise((resolve) => {
       let settled = false;
       const listener = this.panorama.addListener("links_changed", () => {
@@ -1497,6 +1752,7 @@ export class StreetViewController {
         listener.remove();
         resolve(false);
       }, PANO_CHANGE_TIMEOUT_MS);
+      this.lastPanoSwitchAt = performance.now();
       this.panorama.setPano(panoId);
     });
   }
@@ -1542,6 +1798,8 @@ export class StreetViewController {
         if (!viable) continue;
       }
 
+      await this.waitForTransition();
+      if (generation !== this.generation) return false;
       this.applyResync(data, found, projection, distanceM, point.heading, options);
       return true;
     }
@@ -1633,6 +1891,10 @@ export class StreetViewController {
         reject("contributed");
         continue;
       }
+      if (data.location?.pano && this.excludedPanos.has(data.location.pano)) {
+        reject("excluded");
+        continue;
+      }
       // ルート外パノラマ（公園・私道など）や後退方向への再同期は表示しない
       if (projection.offsetM > RESYNC_OFF_ROUTE_METERS) {
         reject("offRoute");
@@ -1720,6 +1982,8 @@ export class StreetViewController {
       }
 
       const point = getPointAtDistance(this.route, candidate.queryDistanceM);
+      await this.waitForTransition();
+      if (generation !== this.generation) return false;
       this.applyResync(
         data,
         found,
@@ -1751,6 +2015,7 @@ export class StreetViewController {
     const onRoute = projection.offsetM <= RESYNC_OFF_ROUTE_METERS;
 
     const latLng = data.location?.latLng;
+    this.lastPanoSwitchAt = performance.now();
     if (latLng) this.panorama.setPosition(latLng);
     this.cancelHeadingTween();
     this.panorama.setPov({

@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { PanoChainBuilder, type PanoMetadataService } from "./panoChainBuilder";
 import { groupMarkedSections, repairPanoChain } from "./panoChainRepair";
+import { buildRouteFromCoordinates } from "./routeGeometry";
 import type { Route, RoutePoint } from "../types";
 
 const METERS_PER_DEGREE_LAT = 111_320;
@@ -38,6 +39,8 @@ type Node = {
   description?: string;
   captureHeading?: number;
   indoor?: boolean;
+  /** 最も近い1枚の検索では返らず、最適な1枚の検索でだけ返る */
+  onlyBest?: boolean;
 };
 
 /** パノラマグラフを再現する StreetViewService モック */
@@ -81,7 +84,7 @@ function mockService(graph: Record<string, Node>): PanoMetadataService {
       const loc = req.location as google.maps.LatLngLiteral;
       let best: { id: string; d: number } | null = null;
       for (const [id, node] of Object.entries(graph)) {
-        if (node.indoor) continue;
+        if (node.indoor || (node.onlyBest && req.preference !== "best")) continue;
         const p = toLatLng(node.x, node.y);
         const d = Math.hypot(
           (p.lat - loc.lat) * METERS_PER_DEGREE_LAT,
@@ -113,10 +116,25 @@ function straightRun(
   return graph;
 }
 
+/** 東へ10m間隔のパノラマ列を作る */
+function eastRun(prefix: string, fromX: number, toX: number, y: number): Record<string, Node> {
+  const graph: Record<string, Node> = {};
+  for (let x = fromX; x <= toX; x += 10) {
+    const links: string[] = [];
+    if (x > fromX) links.push(`${prefix}${x - 10}`);
+    if (x < toX) links.push(`${prefix}${x + 10}`);
+    graph[`${prefix}${x}`] = { x, y, links, imageDate: "2026-11", captureHeading: 90 };
+  }
+  return graph;
+}
+
 describe("PanoChainBuilder", () => {
   beforeEach(() => {
     vi.stubGlobal("google", {
-      maps: { StreetViewSource: { OUTDOOR: "outdoor" } },
+      maps: {
+        StreetViewSource: { OUTDOOR: "outdoor" },
+        StreetViewPreference: { BEST: "best" },
+      },
     });
   });
 
@@ -154,6 +172,94 @@ describe("PanoChainBuilder", () => {
     const panos = chain.entries.map((entry) => entry.pano);
     expect(panos).toContain("m40");
     expect(panos).not.toContain("ramp1");
+  });
+
+  it("広い道へ曲がる交差点（中之島通 → 御堂筋の実際の配置）で、終点まで空きを作らない", async () => {
+    const route = buildRouteFromCoordinates("corner", [
+      toLatLng(-120, 0),
+      toLatLng(0, 0),
+      toLatLng(-3, -34.5),
+      toLatLng(15.5, -36.7),
+    ]);
+    const before: Record<string, Node> = {};
+    for (let x = -120; x <= -30; x += 10) {
+      before[`w${x}`] = {
+        x, y: 1.2, imageDate: "2026-11", captureHeading: 90,
+        links: [x > -120 ? `w${x - 10}` : "", x < -30 ? `w${x + 10}` : "west"].filter(Boolean),
+      };
+    }
+    const graph: Record<string, Node> = {
+      ...before,
+      west: { x: -18.6, y: -0.5, imageDate: "2026-11", captureHeading: 115, links: ["w-30", "entry"] },
+      entry: { x: -10, y: -1.2, imageDate: "2024-08", captureHeading: 90, links: ["west", "center"] },
+      center: { x: -8.4, y: -4, imageDate: "2026-08", captureHeading: 187, links: ["south1", "entry"], onlyBest: true },
+      south1: { x: -9.3, y: -13.3, imageDate: "2026-08", captureHeading: 185, links: ["center", "south2"] },
+      south2: { x: -9.9, y: -22.4, imageDate: "2026-08", captureHeading: 184, links: ["south1", "south3"] },
+      south3: { x: -10.5, y: -31.6, imageDate: "2026-08", captureHeading: 184, links: ["south2", "goal"] },
+      goal: { x: 16.1, y: -37.3, imageDate: "2026-06", captureHeading: 185, links: ["south3"] },
+    };
+
+    const chain = await new PanoChainBuilder(mockService(graph)).build({
+      routeId: "r1",
+      route,
+    });
+
+    expect(chain.entries.slice(-7).map((entry) => entry.pano)).toEqual([
+      "west", "entry", "center", "south1", "south2", "south3", "goal",
+    ]);
+  });
+
+  it("曲がった直後に、離れた歩道の撮影列へ入らない", async () => {
+    // 北へ100m → 東へ150m（大江橋の先と同じ形）
+    const route = buildRouteFromCoordinates("bridge", [
+      toLatLng(0, -100),
+      toLatLng(0, 0),
+      toLatLng(150, 0),
+    ]);
+    const graph: Record<string, Node> = {
+      ...straightRun("n", 0, -100, 0, { imageDate: "2026-11", captureHeading: 0 }),
+      ...eastRun("road", 10, 150, 0),
+      ...eastRun("walk", 10, 150, 7.2),
+    };
+    graph.n0.links.push("walk10");
+
+    const chain = await new PanoChainBuilder(mockService(graph)).build({
+      routeId: "r1",
+      route,
+    });
+
+    const panos = chain.entries.map((entry) => entry.pano);
+    expect(panos.filter((pano) => pano.startsWith("walk"))).toEqual([]);
+    expect(panos).toContain("road50");
+  });
+
+  it("角を曲がった先が続くルートでも、角の画像を寄り道として取り除かない", async () => {
+    // 東へ200m → 南へ40m → 東へ200m。南の区間は離れた車線の画像だけがある
+    const route = buildRouteFromCoordinates("s-corner", [
+      toLatLng(-200, 0),
+      toLatLng(0, 0),
+      toLatLng(0, -40),
+      toLatLng(200, -40),
+    ]);
+    const graph: Record<string, Node> = {
+      ...eastRun("w", -200, -10, 0),
+      ...eastRun("e", 10, 200, -40),
+      center: { x: -8, y: -2.5, links: ["w-10", "s1"], imageDate: "2026-08", captureHeading: 180 },
+      s1: { x: -7.5, y: -12, links: ["center", "s2"], imageDate: "2026-08", captureHeading: 180 },
+      s2: { x: -7.5, y: -22, links: ["s1", "s3"], imageDate: "2026-08", captureHeading: 180 },
+      s3: { x: -7.5, y: -32, links: ["s2", "e10"], imageDate: "2026-08", captureHeading: 180 },
+    };
+    graph["w-10"].links.push("center");
+    graph.e10.links.push("s3");
+
+    const chain = await new PanoChainBuilder(mockService(graph)).build({
+      routeId: "r1",
+      route,
+    });
+
+    const panos = chain.entries.map((entry) => entry.pano);
+    expect(panos).toEqual(expect.arrayContaining(["center", "s1", "s2", "s3", "e10", "e180"]));
+    expect(chain.removedExcursions).toBe(0);
   });
 
   it("リンクが途切れたら近傍検索で乗り継ぎ、gap の印を付ける", async () => {

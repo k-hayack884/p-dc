@@ -167,6 +167,7 @@ function setupMockMaps(graph: PanoGraph) {
   vi.stubGlobal("google", {
     maps: {
       StreetViewSource: { OUTDOOR: "outdoor" },
+      StreetViewPreference: { BEST: "best" },
       StreetViewPanorama: panoramaConstructor.mockImplementation(function (
         _container: HTMLElement,
         options: { pov?: { heading: number; pitch: number } }
@@ -255,6 +256,8 @@ describe("isNearTurn", () => {
 describe("StreetViewController（リンク追従・ハイブリッド方式）", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    // 実際の間隔（600ms）だと遅いので、間隔そのものを確かめるテスト以外は待たない
+    StreetViewController.panoSwitchIntervalMs = 0;
   });
 
   it("初期表示時に近傍のStreet Viewパノラマへ再同期し、課金1回を通知する", async () => {
@@ -1659,8 +1662,208 @@ describe("StreetViewController（リンク追従・ハイブリッド方式）",
         chain
       );
       await expect(controller.ready).resolves.toBe(true);
-      expect(controller.usesChain).toBe(false);
+      expect(mocks.setPano).not.toHaveBeenCalledWith("removed");
       expect(mocks.locationGetPanorama).toHaveBeenCalled();
+    }, 10000);
+
+    /** 走行ループの代わりに少しずつ進め、表示したパノラマの並びを返す */
+    async function rideChain(
+      graph: PanoGraph,
+      chain: ReturnType<typeof chainOf>,
+      {
+        mode = "smooth",
+        from = 0,
+        to,
+        excluded,
+        prepare,
+      }: {
+        mode?: "smooth" | "hop";
+        from?: number;
+        to: number;
+        excluded?: ConstructorParameters<typeof StreetViewController>[6];
+        prepare?: (mocks: ReturnType<typeof setupMockMaps>) => void;
+      }
+    ) {
+      const mocks = setupMockMaps(graph);
+      mocks.locationGetPanorama.mockRejectedValue(new Error("ZERO_RESULTS"));
+      prepare?.(mocks);
+      const controller = new StreetViewController(
+        document.createElement("div"),
+        makeRoute([0, 0, 0, 0, 0, 0]),
+        from,
+        undefined,
+        chain,
+        null,
+        excluded
+      );
+      await controller.ready;
+      controller.setMotionMode(mode);
+      for (let distance = from; distance <= to; distance += 2) {
+        controller.setTarget(distance);
+        await new Promise((resolve) => setTimeout(resolve, 15));
+      }
+      for (let frame = 0; frame < 100; frame += 1) {
+        controller.setTarget(to);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      return {
+        controller,
+        mocks,
+        shown: mocks.setPano.mock.calls.map((call) => call[0] as string),
+      };
+    }
+
+    it.each(["smooth", "hop"] as const)(
+      "1枚なくなっていても、次の画像へ飛ばして終わりまで進む（%s）",
+      async (mode) => {
+        const graph = linkedRun("c", 0, 12);
+        delete graph.c4;
+        const { shown, mocks } = await rideChain(graph, chainOf("c", 0, 12), {
+          mode,
+          to: 120,
+        });
+        expect(shown).not.toContain("c4");
+        expect(shown).toContain("c3");
+        expect(shown).toContain("c5");
+        // まとめ移動は50mたまるまで動かないので、終わりの50m以内まで来ていればよい
+        const last = Number(shown[shown.length - 1].slice(1));
+        expect(last).toBeGreaterThanOrEqual(mode === "smooth" ? 12 : 8);
+        expect(mocks.locationGetPanorama).not.toHaveBeenCalled();
+      },
+      10000
+    );
+
+    it("IDだけ変わった画像は、記録した位置のそばから見つけて使う", async () => {
+      const graph = linkedRun("c", 0, 8);
+      delete graph.c4;
+      graph.renewed = { x: 1, y: 41, links: [] };
+      const { shown } = await rideChain(graph, chainOf("c", 0, 8), { to: 80 });
+      expect(shown).toEqual([
+        "c0", "c1", "c2", "c3", "renewed", "c5", "c6", "c7", "c8",
+      ]);
+    }, 10000);
+
+    it.each([
+      ["左右に離れた別の道", { x: 6, y: 41 }, undefined],
+      [
+        "除外した場所",
+        { x: 1, y: 41 },
+        { panos: ["old"], spots: [{ pano: "old", distanceM: 40, sideM: 1 }] },
+      ],
+      ["除外した画像", { x: 1, y: 41 }, { panos: ["renewed"] }],
+    ])("代わりの画像が%sなら使わず、次の画像へ進む", async (_name, at, excluded) => {
+      const graph = linkedRun("c", 0, 8);
+      delete graph.c4;
+      graph.renewed = { ...at, links: [] };
+      const { shown } = await rideChain(graph, chainOf("c", 0, 8), {
+        to: 80,
+        excluded,
+      });
+      expect(shown).not.toContain("renewed");
+      expect(shown[shown.length - 1]).toBe("c8");
+    }, 10000);
+
+    it("続けてなくなっていたら探索方式で走り、表示できる画像まで来たら列へ戻る", async () => {
+      const graph = { ...linkedRun("c", 0, 2), ...linkedRun("l", 3, 9), ...linkedRun("d", 10, 14) };
+      graph.c2.links.push({ pano: "l3", heading: 0 });
+      const chain = [...chainOf("c", 0, 9), ...chainOf("d", 10, 14)];
+      const { shown } = await rideChain(graph, chain, { to: 140 });
+      expect(shown.filter((pano) => pano.startsWith("l")).length).toBeGreaterThan(2);
+      expect(shown).not.toContain("c5");
+      expect(shown[shown.length - 1]).toBe("d14");
+    }, 10000);
+
+    it("開始地点の画像がなければ探索方式で始め、あとで列へ移る", async () => {
+      const graph = { ...linkedRun("l", 0, 3), ...linkedRun("c", 4, 8) };
+      const { shown } = await rideChain(graph, chainOf("c", 0, 8), {
+        to: 80,
+        prepare: (mocks) =>
+          mocks.locationGetPanorama.mockResolvedValue({
+            data: {
+              location: { latLng: latLngFns(0, 0), pano: "l0" },
+              links: graph.l0.links,
+            },
+          }),
+      });
+      expect(shown).not.toContain("c0");
+      expect(shown[shown.length - 1]).toBe("c8");
+    }, 10000);
+
+    it("探索方式が列と同じ道を先に進んでいても、列へ戻る", async () => {
+      // l系の画像はどこまでも続くので、列へ戻らなければ最後まで l のまま
+      const graph = { ...linkedRun("l", 0, 12), ...linkedRun("c", 3, 12) };
+      const { shown } = await rideChain(graph, chainOf("c", 0, 12), {
+        to: 120,
+        prepare: (mocks) =>
+          mocks.locationGetPanorama.mockResolvedValue({
+            data: {
+              location: { latLng: latLngFns(0, 0), pano: "l0" },
+              links: graph.l0.links,
+            },
+          }),
+      });
+      expect(shown.slice(-8)).toEqual([
+        "c5", "c6", "c7", "c8", "c9", "c10", "c11", "c12",
+      ]);
+    }, 10000);
+
+    it.each(["smooth", "hop"] as const)(
+      "前の移動アニメーションが終わるまで次の画像へ切り替えない（%s）",
+      async (mode) => {
+        StreetViewController.panoSwitchIntervalMs = 100;
+        const { graph, chain } = chainFixture(8);
+        const mocks = setupMockMaps(graph);
+        const controller = new StreetViewController(
+          document.createElement("div"),
+          makeRoute([0, 0, 0, 0]),
+          0,
+          undefined,
+          chain
+        );
+        await controller.ready;
+        controller.setMotionMode(mode);
+        const times: number[] = [];
+        const original = mocks.setPano.getMockImplementation()!;
+        mocks.setPano.mockImplementation((pano: string) => {
+          times.push(performance.now());
+          return original(pano);
+        });
+        controller.setTarget(60);
+        await vi.waitFor(() => expect(times.length).toBeGreaterThanOrEqual(3), {
+          timeout: 3000,
+        });
+        times.slice(1).forEach((time, index) => {
+          expect(time - times[index]).toBeGreaterThanOrEqual(95);
+        });
+      }
+    );
+
+    it("通信失敗では「なくなった」と決めつけず、代わりも探さない", async () => {
+      const graph = linkedRun("c", 0, 8);
+      const { controller, shown } = await rideChain(graph, chainOf("c", 0, 8), {
+        to: 80,
+        prepare: (mocks) => {
+          const original = mocks.getPanorama.getMockImplementation()!;
+          let failed = false;
+          mocks.getPanorama.mockImplementation(async (request) => {
+            if (request.pano === "c4" && !failed) {
+              failed = true;
+              throw Object.assign(new Error("UNKNOWN_ERROR"), { code: "UNKNOWN_ERROR" });
+            }
+            return original(request);
+          });
+        },
+      });
+      expect(controller.diagnostics).not.toContainEqual(
+        expect.objectContaining({ reason: "missing" })
+      );
+      expect(shown[shown.length - 1]).toBe("c8");
+    }, 10000);
+
+    it("列の最後の画像より先は探索方式で終点へ進む", async () => {
+      const graph = linkedRun("c", 0, 20);
+      const { shown } = await rideChain(graph, chainOf("c", 0, 8), { to: 150 });
+      expect(shown[shown.length - 1]).toBe("c15");
     }, 10000);
   });
 });
