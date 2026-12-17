@@ -2,7 +2,7 @@
  * 開発サーバーの .data/ に保存するAPIの共通処理。
  * 失敗を「データなし」と取り違えないよう、失敗時は必ず例外にする。
  */
-async function request(
+export async function requestLocalData(
   path: string,
   action: string,
   init?: RequestInit
@@ -31,7 +31,7 @@ export async function fetchLocalData(
   label: string
 ): Promise<unknown> {
   const action = `${label}の読み込み`;
-  const response = await request(path, action);
+  const response = await requestLocalData(path, action);
   try {
     return await response.json();
   } catch {
@@ -45,7 +45,7 @@ export async function putLocalItem(
   item: unknown,
   label: string
 ): Promise<void> {
-  await request(`${path}/${encodeURIComponent(id)}`, `${label}の保存`, {
+  await requestLocalData(`${path}/${encodeURIComponent(id)}`, `${label}の保存`, {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(item),
@@ -57,7 +57,7 @@ export async function deleteLocalItem(
   id: string,
   label: string
 ): Promise<void> {
-  await request(`${path}/${encodeURIComponent(id)}`, `${label}の削除`, {
+  await requestLocalData(`${path}/${encodeURIComponent(id)}`, `${label}の削除`, {
     method: "DELETE",
   });
 }

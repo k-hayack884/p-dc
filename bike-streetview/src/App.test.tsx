@@ -516,6 +516,118 @@ describe("Appのルート画面遷移", () => {
     });
   });
 
+  it("ルート編集で入れた解説を、経由地とゴールに着いたときに出す", async () => {
+    let frame: FrameRequestCallback = () => undefined;
+    vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
+      frame = callback;
+      return 1;
+    });
+    const point = (distance: number) => ({
+      lat: 34.7 + distance / 10000,
+      lng: 135.5,
+      distance,
+      elevation: 0,
+      grade: 0,
+      heading: 0,
+    });
+    const waypoint = (distance: number, label: string) => ({
+      latitude: 34.7 + distance / 10000,
+      longitude: 135.5,
+      label,
+    });
+    await saveCustomRoute(
+      {
+        name: "解説テスト",
+        origin: waypoint(0, "出発"),
+        destination: waypoint(100, "終点"),
+        intermediates: [waypoint(50, "大江橋")],
+        travelMode: "DRIVE",
+        includeElevation: false,
+      },
+      {
+        route: {
+          name: "解説テスト",
+          intervalMeters: 50,
+          points: [point(0), point(50), point(100)],
+        },
+        routeType: "車ルート",
+      }
+    );
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(<App />);
+    });
+    const openEditor = () =>
+      act(async () => {
+        container
+          .querySelector<HTMLButtonElement>(
+            'button[aria-label="解説テストの地点ラベルを編集"]'
+          )
+          ?.click();
+      });
+    const field = (name: string) =>
+      container.querySelector<HTMLTextAreaElement>(
+        `textarea[aria-label="解説テストの${name}の解説"]`
+      ) as HTMLTextAreaElement;
+    await openEditor();
+    expect(field("経由地1").maxLength).toBe(1000);
+    await act(async () => {
+      updateTextArea(field("経由地1"), "橋の解説\n二行目");
+      updateTextArea(field("目的地"), "あ".repeat(1001));
+    });
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>(
+          ".point-label-editor-actions button[type='submit']"
+        )
+        ?.click();
+    });
+    await openEditor();
+    expect(field("経由地1").value).toBe("橋の解説\n二行目");
+    expect(field("目的地").value).toHaveLength(1000);
+    await act(async () => {
+      findButtonByText(container, "キャンセル")?.click();
+    });
+
+    await act(async () => {
+      findButtonByText(container, "解説テスト")?.click();
+      await Promise.resolve();
+    });
+    await vi.waitFor(() => {
+      expect(container.querySelector(".app .hud")).not.toBeNull();
+    });
+    for (let i = 0; i < 36; i += 1) {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp" }));
+    }
+    // 時速36kmで0.5秒ずつ（1コマ5m）進める
+    let time = performance.now();
+    const ride = async (frames: number) => {
+      for (let i = 0; i < frames; i += 1) {
+        time += 500;
+        await act(async () => frame(time));
+      }
+    };
+    const guide = () => container.querySelector(".arrival-guide");
+
+    await ride(8);
+    expect(guide()).toBeNull();
+    await ride(3);
+    expect(guide()?.querySelector("h2")?.textContent).toBe("大江橋");
+    expect(guide()?.querySelector("p")?.textContent).toBe("橋の解説\n二行目");
+
+    await ride(12);
+    expect(container.textContent).toContain("ゴール！");
+    expect(guide()?.querySelector("h2")?.textContent).toBe("終点");
+
+    await act(async () => {
+      findButtonByText(container, "ルート選択へ戻る")?.click();
+    });
+    expect(guide()).toBeNull();
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
   it("ルート一覧から標準ルートを削除して復元できる", async () => {
     saveRouteProgress("esaka-minoh-kayano", 500);
     const root = createRoot(container);

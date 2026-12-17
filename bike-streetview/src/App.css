@@ -822,7 +822,24 @@
   font-weight: 700;
 }
 
-.point-label-editor-fields input {
+.point-description-label {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.point-description-label small {
+  color: #94a3b8;
+  font-weight: 400;
+}
+
+.point-label-editor-fields textarea {
+  resize: vertical;
+  line-height: 1.6;
+}
+
+.point-label-editor-fields input,
+.point-label-editor-fields textarea {
   box-sizing: border-box;
   width: 100%;
   padding: 10px 11px;
@@ -831,6 +848,50 @@
   color: #fff;
   font: inherit;
   background: #111827;
+}
+
+.point-image-field {
+  display: grid;
+  gap: 8px;
+}
+
+.point-image-preview {
+  display: grid;
+  grid-template-columns: 140px minmax(0, 1fr);
+  align-items: center;
+  gap: 14px;
+}
+
+.point-image-preview img {
+  width: 140px;
+  height: 100px;
+  border-radius: 8px;
+  object-fit: contain;
+  background: #000;
+}
+
+.point-image-preview > div {
+  display: grid;
+  justify-items: start;
+  gap: 8px;
+}
+
+.point-image-preview label {
+  width: 100%;
+}
+
+.point-image-preview button {
+  padding: 6px 12px;
+  border: 0;
+  border-radius: 999px;
+  color: #fff;
+  background: #475569;
+  cursor: pointer;
+}
+
+.point-image-error {
+  color: #fecaca;
+  font-size: 13px;
 }
 
 .point-label-editor-note {
@@ -1101,12 +1162,160 @@
   background: #b91c1c;
 }
 
-.mini-route-map {
+/* 到着時の解説とミニマップを縦に並べる。上は右上のルート名を避ける */
+.route-map-column {
   position: absolute;
+  top: 54px;
   right: 18px;
   bottom: 122px;
-  z-index: 10;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  gap: 12px;
   width: 330px;
+  pointer-events: none;
+}
+
+.route-map-column > * {
+  box-sizing: border-box;
+  pointer-events: auto;
+}
+
+/* ゴールの表示（z-index: 20）と重なっても×を押せるようにする */
+.arrival-guide {
+  position: relative;
+  z-index: 25;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  padding: 14px 16px;
+  border: 1px solid rgba(147, 197, 253, 0.62);
+  border-radius: 16px;
+  color: #fff;
+  background: rgba(2, 6, 23, 0.88);
+  animation: arrival-guide-in 600ms ease both;
+}
+
+.arrival-guide.is-closing {
+  pointer-events: none;
+  animation: arrival-guide-out 500ms ease both;
+}
+
+.arrival-guide header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.arrival-guide h2 {
+  margin: 0;
+  font-size: 20px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.arrival-guide header button,
+.enlarged-image button {
+  flex-shrink: 0;
+  width: 32px;
+  height: 32px;
+  border: 0;
+  border-radius: 50%;
+  color: #fff;
+  font-size: 20px;
+  line-height: 1;
+  background: #475569;
+  cursor: pointer;
+}
+
+.arrival-guide-body {
+  min-height: 0;
+  margin-top: 10px;
+  overflow-y: auto;
+}
+
+.arrival-guide figure {
+  margin-bottom: 10px;
+}
+
+.arrival-guide figure button {
+  display: block;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: zoom-in;
+}
+
+.arrival-guide figure img {
+  display: block;
+  width: 100%;
+  max-height: 240px;
+  border-radius: 8px;
+  object-fit: contain;
+  background: #000;
+}
+
+.arrival-guide figcaption {
+  margin-top: 6px;
+  color: #b8c4d1;
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+/* 下端のGoogleのロゴと著作権表示は覆わない */
+.enlarged-image {
+  position: fixed;
+  inset: 0 0 32px;
+  z-index: 90;
+  display: grid;
+  grid-template-rows: minmax(0, 1fr) auto;
+  place-items: center;
+  gap: 12px;
+  padding: 24px 64px;
+  color: #fff;
+  font-family: "Hiragino Sans", "Noto Sans JP", system-ui, sans-serif;
+  background: rgba(2, 6, 23, 0.92);
+  cursor: zoom-out;
+}
+
+.enlarged-image img {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+}
+
+.enlarged-image button {
+  position: absolute;
+  top: 16px;
+  right: 16px;
+}
+
+.arrival-guide p {
+  font-size: 15px;
+  line-height: 1.7;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+@keyframes arrival-guide-in {
+  from {
+    opacity: 0;
+  }
+}
+
+@keyframes arrival-guide-out {
+  to {
+    opacity: 0;
+  }
+}
+
+.mini-route-map {
+  position: relative;
+  z-index: 10;
+  flex-shrink: 0;
   padding: 12px;
   border: 1px solid rgba(148, 163, 184, 0.28);
   border-radius: 16px;
@@ -1535,10 +1744,13 @@
     justify-content: flex-start;
   }
 
-  .mini-route-map {
+  .route-map-column {
     right: 10px;
     bottom: 86px;
     width: min(260px, calc(100vw - 20px));
+  }
+
+  .mini-route-map {
     padding: 10px;
   }
 

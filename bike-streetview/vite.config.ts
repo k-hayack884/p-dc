@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { loadEnv, type Plugin } from "vite";
 import { defineConfig } from "vitest/config";
 import react from "@vitejs/plugin-react";
+import { createImageHandler } from "./server/localImageStore";
 import {
   createCollectionHandler,
   listCollection,
@@ -789,6 +790,10 @@ function localDataApiPlugin(): Plugin {
           dataFile("pano-chain-settings.json"),
           recordCollection
         )
+      );
+      server.middlewares.use(
+        "/api/point-images",
+        createImageHandler(dataFile("point-images"))
       );
     },
   };

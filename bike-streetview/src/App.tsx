@@ -1,6 +1,7 @@
 import {
   type ChangeEvent,
   type FormEvent,
+  Fragment,
   useCallback,
   useEffect,
   useMemo,
@@ -98,6 +99,18 @@ import {
 import { countRouteCompletions } from "./modules/routeCompletions";
 import { loadRides, RideRecorder } from "./modules/rideHistory";
 import type { Ride, RideInput } from "./modules/rideHistory";
+import { ArrivalGuide } from "./ArrivalGuide";
+import type { ArrivalGuideContent } from "./ArrivalGuide";
+import {
+  deletePointImages,
+  exportPointImages,
+  importPointImages,
+  parsePointImage,
+  storeDrafts,
+  type PointImage,
+  type PointImageDraft,
+} from "./modules/pointImages";
+import { PointImageField } from "./PointImageField";
 import { RideSummary } from "./RideSummary";
 import type { ResumableRide } from "./RideSummary";
 import {
@@ -139,6 +152,7 @@ const MINI_MAP_HEIGHT = 210;
 const MINI_MAP_PADDING = 21;
 const WAYPOINT_ARRIVAL_THRESHOLD_METERS = 2;
 const WAYPOINT_ARRIVAL_BANNER_MS = 5000;
+const POINT_DESCRIPTION_MAX_LENGTH = 1000;
 
 type Hud = {
   speedKmh: number;
@@ -191,6 +205,9 @@ type RouteMapMarker = {
   lat: number;
   lng: number;
   label?: string;
+  /** 到着したときに出す解説 */
+  description?: string;
+  image?: PointImage;
 };
 
 type RouteWaypointProgress = RouteMapMarker & {
@@ -203,12 +220,25 @@ type RoutePointLabelOverrides = {
   startLabel?: string;
   goalLabel?: string;
   waypointLabels?: string[];
+  goalDescription?: string;
+  /** waypointLabelsと同じ並び。解説がない経由地は空文字 */
+  waypointDescriptions?: string[];
+  goalImage?: PointImage;
+  /** waypointLabelsと同じ並び。画像がない経由地はnull */
+  waypointImages?: Array<PointImage | null>;
 };
 
 type RoutePointLabelValues = {
   startLabel: string;
   goalLabel: string;
   waypointLabels: string[];
+  goalDescription: string;
+  waypointDescriptions: string[];
+};
+
+type PointImageDrafts = {
+  goal: PointImageDraft | null;
+  waypoints: Array<PointImageDraft | null>;
 };
 
 type PointLabelEditorState = {
@@ -217,6 +247,9 @@ type PointLabelEditorState = {
   startLabel: string;
   goalLabel: string;
   waypointLabels: string[];
+  goalDescription: string;
+  waypointDescriptions: string[];
+  images: PointImageDrafts;
   defaults: RoutePointLabelValues;
 };
 
@@ -318,6 +351,13 @@ function saveRouteDescriptions(descriptions: Record<string, string>): void {
   );
 }
 
+function normalizePointDescription(text: string): string {
+  return text
+    .replaceAll("\r\n", "\n")
+    .trim()
+    .slice(0, POINT_DESCRIPTION_MAX_LENGTH);
+}
+
 function loadRoutePointLabelOverrides(): Record<
   string,
   RoutePointLabelOverrides
@@ -349,6 +389,23 @@ function loadRoutePointLabelOverrides(): Record<
                     (label): label is string => typeof label === "string"
                   )
                 : undefined,
+              goalDescription:
+                typeof candidate.goalDescription === "string"
+                  ? normalizePointDescription(candidate.goalDescription)
+                  : undefined,
+              waypointDescriptions: Array.isArray(
+                candidate.waypointDescriptions
+              )
+                ? candidate.waypointDescriptions.map((text: unknown) =>
+                    typeof text === "string"
+                      ? normalizePointDescription(text)
+                      : ""
+                  )
+                : undefined,
+              goalImage: parsePointImage(candidate.goalImage) ?? undefined,
+              waypointImages: Array.isArray(candidate.waypointImages)
+                ? candidate.waypointImages.map(parsePointImage)
+                : undefined,
             },
           ],
         ];
@@ -363,6 +420,12 @@ function saveRoutePointLabelOverrides(
   labels: Record<string, RoutePointLabelOverrides>
 ): void {
   window.localStorage.setItem(ROUTE_POINT_LABELS_KEY, JSON.stringify(labels));
+}
+
+function pointImageIds(overrides?: RoutePointLabelOverrides): string[] {
+  return [overrides?.goalImage, ...(overrides?.waypointImages ?? [])].flatMap(
+    (image) => (image ? [image.id] : [])
+  );
 }
 
 function routeWaypointLabel(waypoint: RouteWaypointInput): string {
@@ -611,6 +674,8 @@ function defaultRoutePointLabels(
       waypointLabels: routeWaypointsFromInputs(
         customRoute.request.intermediates
       ).map((waypoint) => waypoint.label ?? ""),
+      goalDescription: "",
+      waypointDescriptions: [],
     };
   }
 
@@ -624,6 +689,8 @@ function defaultRoutePointLabels(
     waypointLabels: (
       BUILT_IN_ROUTE_WAYPOINTS[routeId as BuiltInRouteId] ?? []
     ).map((waypoint) => waypoint.label ?? ""),
+    goalDescription: "",
+    waypointDescriptions: [],
   };
 }
 
@@ -639,6 +706,8 @@ function applyPointLabelOverridesToValues(
     waypointLabels: defaults.waypointLabels.map(
       (label, index) => overrides.waypointLabels?.[index]?.trim() || label
     ),
+    goalDescription: overrides.goalDescription ?? "",
+    waypointDescriptions: overrides.waypointDescriptions ?? [],
   };
 }
 
@@ -655,6 +724,8 @@ function applyPointLabelOverrides(
     waypoints: routeData.waypoints.map((waypoint, index) => ({
       ...waypoint,
       label: overrides.waypointLabels?.[index]?.trim() || waypoint.label,
+      description: overrides.waypointDescriptions?.[index],
+      image: overrides.waypointImages?.[index] ?? undefined,
     })),
   };
 }
@@ -763,6 +834,10 @@ export default function App() {
     label: string;
   } | null>(null);
 
+  const [arrivalGuide, setArrivalGuide] = useState<ArrivalGuideContent | null>(
+    null
+  );
+
   const distanceRef = useRef(0);
   const recorderRef = useRef<RideProgressRecorder | null>(null);
   const rideRecorderRef = useRef<RideRecorder | null>(null);
@@ -779,11 +854,22 @@ export default function App() {
   const reachedWaypointIdsRef = useRef<Set<string>>(new Set());
   const waypointArrivalTimerRef = useRef<number | null>(null);
 
-  const clearWaypointArrivalTimer = () => {
+  const clearWaypointArrivalTimer = useCallback(() => {
     if (waypointArrivalTimerRef.current === null) return;
     window.clearTimeout(waypointArrivalTimerRef.current);
     waypointArrivalTimerRef.current = null;
-  };
+  }, []);
+
+  const clearArrivals = useCallback(() => {
+    clearWaypointArrivalTimer();
+    setWaypointArrival(null);
+    setArrivalGuide(null);
+  }, [clearWaypointArrivalTimer]);
+
+  const removeClosedGuide = useCallback((id: string) => {
+    // 閉じている間に次の地点へ着いたときは、新しい解説を残す
+    setArrivalGuide((current) => (current?.id === id ? null : current));
+  }, []);
 
   useEffect(() => {
     if (!selectedRouteId) return;
@@ -826,8 +912,7 @@ export default function App() {
               )
               .map((waypoint) => waypoint.id)
           );
-          clearWaypointArrivalTimer();
-          setWaypointArrival(null);
+          clearArrivals();
           setRoute({ ...labeledResult.route, name: displayName });
           setRouteStartLabel(labeledResult.startLabel);
           setRouteGoalLabel(labeledResult.goalLabel);
@@ -853,7 +938,13 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [customRoutes, routePointLabels, routeTitles, selectedRouteId]);
+  }, [
+    clearArrivals,
+    customRoutes,
+    routePointLabels,
+    routeTitles,
+    selectedRouteId,
+  ]);
 
   useEffect(() => {
     if (!previewRouteId) return;
@@ -1160,6 +1251,8 @@ export default function App() {
     };
   }, [route, selectedRouteId]);
 
+  const { goalDescription, goalImage } =
+    (selectedRouteId ? routePointLabels[selectedRouteId] : undefined) ?? {};
   const routeWaypointProgress = useMemo(
     () => (route ? buildRouteWaypointProgress(route, routeWaypoints) : []),
     [route, routeWaypoints]
@@ -1175,7 +1268,7 @@ export default function App() {
   );
 
   useEffect(() => {
-    if (!route || routeWaypointProgress.length === 0) {
+    if (!route) {
       previousWaypointDistanceRef.current = hud.distanceM;
       return;
     }
@@ -1188,8 +1281,7 @@ export default function App() {
       previousDistance
     ) {
       reachedWaypointIdsRef.current = new Set();
-      clearWaypointArrivalTimer();
-      setWaypointArrival(null);
+      clearArrivals();
     }
 
     const arrivedWaypoint = routeWaypointProgress.find((waypoint) => {
@@ -1214,16 +1306,50 @@ export default function App() {
         setWaypointArrival(null);
         waypointArrivalTimerRef.current = null;
       }, WAYPOINT_ARRIVAL_BANNER_MS);
+      if (arrivedWaypoint.description || arrivedWaypoint.image) {
+        setArrivalGuide({
+          id: arrivedWaypoint.id,
+          title: arrivedWaypoint.label,
+          description: arrivedWaypoint.description ?? "",
+          image: arrivedWaypoint.image,
+          panoCount: hud.panoCount,
+        });
+      }
+    }
+
+    const totalM = totalDistance(route);
+    if (
+      (goalDescription || goalImage) &&
+      !isGoalDistance(previousDistance, totalM) &&
+      isGoalDistance(currentDistance, totalM)
+    ) {
+      setArrivalGuide({
+        id: "goal",
+        title: routeGoalLabel || "ゴール",
+        description: goalDescription ?? "",
+        image: goalImage,
+        panoCount: hud.panoCount,
+      });
     }
 
     previousWaypointDistanceRef.current = currentDistance;
-  }, [hud.distanceM, route, routeWaypointProgress]);
+  }, [
+    clearArrivals,
+    clearWaypointArrivalTimer,
+    goalDescription,
+    goalImage,
+    hud.distanceM,
+    hud.panoCount,
+    route,
+    routeGoalLabel,
+    routeWaypointProgress,
+  ]);
 
   useEffect(() => {
     return () => {
       clearWaypointArrivalTimer();
     };
-  }, []);
+  }, [clearWaypointArrivalTimer]);
 
   const connectSerial = async () => {
     if (serialConnecting) return;
@@ -1344,12 +1470,33 @@ export default function App() {
       startLabel: values.startLabel,
       goalLabel: values.goalLabel,
       waypointLabels: values.waypointLabels,
+      goalDescription: values.goalDescription,
+      waypointDescriptions: values.waypointDescriptions,
+      images: {
+        goal: routePointLabels[routeId]?.goalImage ?? null,
+        waypoints: values.waypointLabels.map(
+          (_, index) =>
+            routePointLabels[routeId]?.waypointImages?.[index] ?? null
+        ),
+      },
       defaults,
     });
   };
 
-  const savePointLabelEdit = (values: RoutePointLabelValues) => {
+  /** 保存できなければ例外にする（編集画面が開いたまま理由を表示する） */
+  const savePointLabelEdit = async (
+    values: RoutePointLabelValues,
+    drafts: PointImageDrafts
+  ) => {
     if (!pointLabelEditor) return;
+    const { images, newIds } = await storeDrafts([
+      drafts.goal,
+      ...drafts.waypoints,
+    ]);
+    const [goalImage, ...waypointImages] = images;
+    const previousIds = pointImageIds(
+      routePointLabels[pointLabelEditor.routeId]
+    );
 
     const nextLabels = { ...routePointLabels };
     const startLabel = values.startLabel.trim();
@@ -1374,17 +1521,35 @@ export default function App() {
       nextOverride.waypointLabels = waypointOverrides;
     }
 
-    if (
-      nextOverride.startLabel ||
-      nextOverride.goalLabel ||
-      nextOverride.waypointLabels
-    ) {
+    const goalDescription = normalizePointDescription(values.goalDescription);
+    if (goalDescription) nextOverride.goalDescription = goalDescription;
+
+    const waypointDescriptions = values.waypointDescriptions.map(
+      normalizePointDescription
+    );
+    if (waypointDescriptions.some(Boolean)) {
+      nextOverride.waypointDescriptions = waypointDescriptions;
+    }
+
+    if (goalImage) nextOverride.goalImage = goalImage;
+    if (waypointImages.some(Boolean)) {
+      nextOverride.waypointImages = waypointImages;
+    }
+
+    if (Object.keys(nextOverride).length > 0) {
       nextLabels[pointLabelEditor.routeId] = nextOverride;
     } else {
       delete nextLabels[pointLabelEditor.routeId];
     }
 
-    saveRoutePointLabelOverrides(nextLabels);
+    try {
+      saveRoutePointLabelOverrides(nextLabels);
+    } catch (error) {
+      await deletePointImages(newIds);
+      throw error;
+    }
+    const usedIds = new Set(pointImageIds(nextOverride));
+    void deletePointImages(previousIds.filter((id) => !usedIds.has(id)));
     setRoutePointLabels(nextLabels);
     setPointLabelEditor(null);
   };
@@ -1411,6 +1576,7 @@ export default function App() {
       deletePanoChain(routeId),
       deletePanoChainSettings(routeId),
     ]).catch((error: Error) => setStorageError(error.message));
+    void deletePointImages(pointImageIds(routePointLabels[routeId]));
     clearRouteProgress(routeId);
     const { [routeId]: _deletedTitle, ...nextTitles } = routeTitles;
     const { [routeId]: _deletedDescription, ...nextDescriptions } =
@@ -1567,15 +1733,21 @@ export default function App() {
 
   const exportLocalData = async () => {
     let exportData;
+    let missingImageCount: number;
     try {
       // 画面の一覧は読み込みに失敗していることがあるため、保存先から読み直す
       const [routes, settings] = await Promise.all([
         loadCustomRoutes(),
         loadPanoChainSettings(),
       ]);
+      const { images, missingCount } = await exportPointImages(
+        Object.values(loadRoutePointLabelOverrides()).flatMap(pointImageIds)
+      );
+      missingImageCount = missingCount;
       exportData = exportAppData(
         window.localStorage,
-        toTransferRoutes(routes, settings)
+        toTransferRoutes(routes, settings),
+        images
       );
     } catch (error) {
       setDataTransferMessage(
@@ -1596,7 +1768,13 @@ export default function App() {
     setDataTransferMessage(
       `ルート${exportData.routes?.length ?? 0}件と設定${
         Object.keys(exportData.items).length
-      }件を書き出しました。`
+      }件、画像${
+        Object.keys(exportData.images ?? {}).length
+      }件を書き出しました。${
+        missingImageCount > 0
+          ? `見つからない画像${missingImageCount}件は含めていません。`
+          : ""
+      }`
     );
   };
 
@@ -1617,6 +1795,8 @@ export default function App() {
     try {
       const text = await file.text();
       const exportData = parseAppDataExport(text);
+      // 画像のない解説が残らないよう、画像を先に保存する
+      await importPointImages(exportData.images ?? {});
       const result = importAppData(window.localStorage, exportData);
       setDataTransferMessage("ルートを取得しています…");
       const routes = await importTransferRoutes(exportData.routes ?? []);
@@ -1713,8 +1893,7 @@ export default function App() {
     distanceRef.current = 0;
     previousWaypointDistanceRef.current = 0;
     reachedWaypointIdsRef.current = new Set();
-    clearWaypointArrivalTimer();
-    setWaypointArrival(null);
+    clearArrivals();
     setRoute(null);
     setRouteStartLabel(undefined);
     setRouteGoalLabel(undefined);
@@ -1806,8 +1985,7 @@ export default function App() {
     recorderRef.current?.reset();
     previousWaypointDistanceRef.current = 0;
     reachedWaypointIdsRef.current = new Set();
-    clearWaypointArrivalTimer();
-    setWaypointArrival(null);
+    clearArrivals();
     if (selectedRouteId) clearRouteProgress(selectedRouteId);
     keyboardRef.current?.stopPedaling();
     virtualRef.current?.setTargetRpm(0);
@@ -1885,7 +2063,7 @@ export default function App() {
             <div>
               <strong>Mac / Windows データ移行</strong>
               <p>
-                作成したルートの地点、区間の設定、ルート名、進捗、完走履歴、走行の記録をJSONで引き継げます。経路は読み込み時に取得し直すため、移行先にもAPIキーが必要です。
+                作成したルートの地点、区間の設定、ルート名、到着時の解説と画像、進捗、完走履歴、走行の記録をJSONで引き継げます。経路は読み込み時に取得し直すため、移行先にもAPIキーが必要です。
               </p>
             </div>
             <div className="data-transfer-actions">
@@ -2110,13 +2288,23 @@ export default function App() {
         )}
       </div>
 
-      <MiniRouteMap
-        route={route}
-        currentDistanceM={hud.distanceM}
-        startLabel={routeStartLabel}
-        goalLabel={routeGoalLabel}
-        waypoints={routeWaypoints}
-      />
+      <div className="route-map-column">
+        {arrivalGuide && (
+          <ArrivalGuide
+            key={arrivalGuide.id}
+            guide={arrivalGuide}
+            panoCount={hud.panoCount}
+            onClosed={removeClosedGuide}
+          />
+        )}
+        <MiniRouteMap
+          route={route}
+          currentDistanceM={hud.distanceM}
+          startLabel={routeStartLabel}
+          goalLabel={routeGoalLabel}
+          waypoints={routeWaypoints}
+        />
+      </div>
 
       {waypointArrival && (
         <div
@@ -2695,33 +2883,90 @@ function RouteCard({
 
 type PointLabelEditorDialogProps = {
   editor: PointLabelEditorState;
-  onSave: (values: RoutePointLabelValues) => void;
+  onSave: (
+    values: RoutePointLabelValues,
+    images: PointImageDrafts
+  ) => Promise<void>;
   onCancel: () => void;
 };
+
+function PointDescriptionField({
+  name,
+  label,
+  ariaLabel,
+  defaultValue,
+}: {
+  name: string;
+  label: string;
+  ariaLabel: string;
+  defaultValue: string;
+}) {
+  const [length, setLength] = useState(defaultValue.length);
+  return (
+    <label>
+      <span className="point-description-label">
+        {label}（到着時に表示・任意）
+        <small>
+          {length} / {POINT_DESCRIPTION_MAX_LENGTH}文字
+        </small>
+      </span>
+      <textarea
+        name={name}
+        aria-label={ariaLabel}
+        defaultValue={defaultValue}
+        maxLength={POINT_DESCRIPTION_MAX_LENGTH}
+        rows={4}
+        placeholder="例: 地名の由来や見どころ"
+        onChange={(event) => setLength(event.target.value.length)}
+      />
+    </label>
+  );
+}
 
 function PointLabelEditorDialog({
   editor,
   onSave,
   onCancel,
 }: PointLabelEditorDialogProps) {
-  const submitPointLabels = (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    const formData = new FormData(event.currentTarget);
+  const [images, setImages] = useState(editor.images);
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
 
-    onSave({
+  const cancel = () => {
+    if (!saving) onCancel();
+  };
+
+  const submitPointLabels = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (saving) return;
+    const formData = new FormData(event.currentTarget);
+    const values: RoutePointLabelValues = {
       startLabel: String(formData.get("startLabel") ?? ""),
       goalLabel: String(formData.get("goalLabel") ?? ""),
       waypointLabels: editor.waypointLabels.map((_, index) =>
         String(formData.get(`waypointLabel-${index}`) ?? "")
       ),
-    });
+      goalDescription: String(formData.get("goalDescription") ?? ""),
+      waypointDescriptions: editor.waypointLabels.map((_, index) =>
+        String(formData.get(`waypointDescription-${index}`) ?? "")
+      ),
+    };
+
+    setSaving(true);
+    setSaveError(null);
+    try {
+      await onSave(values, images);
+    } catch (error) {
+      setSaveError((error as Error).message);
+      setSaving(false);
+    }
   };
 
   return (
     <div
       className="point-label-editor-backdrop"
       role="presentation"
-      onClick={onCancel}
+      onClick={cancel}
     >
       <section
         className="point-label-editor-dialog"
@@ -2735,7 +2980,7 @@ function PointLabelEditorDialog({
             <p className="route-selection-kicker">ROUTE POINT LABELS</p>
             <h2 id="point-label-editor-title">{editor.title}</h2>
           </div>
-          <button type="button" onClick={onCancel}>
+          <button type="button" onClick={cancel}>
             閉じる
           </button>
         </div>
@@ -2759,17 +3004,50 @@ function PointLabelEditorDialog({
               placeholder="例: 奈良駅"
             />
           </label>
+          <PointDescriptionField
+            name="goalDescription"
+            label="目的地の解説"
+            ariaLabel={`${editor.title}の目的地の解説`}
+            defaultValue={editor.goalDescription}
+          />
+          <PointImageField
+            label="目的地の画像"
+            ariaLabel={`${editor.title}の目的地の画像`}
+            draft={images.goal}
+            onChange={(goal) => setImages((current) => ({ ...current, goal }))}
+          />
           {editor.waypointLabels.length > 0 ? (
             editor.waypointLabels.map((label, index) => (
-              <label key={index}>
-                経由地{index + 1}ラベル
-                <input
-                  name={`waypointLabel-${index}`}
-                  aria-label={`${editor.title}の経由地${index + 1}ラベル`}
-                  defaultValue={label}
-                  placeholder={`例: 経由地${index + 1}`}
+              <Fragment key={index}>
+                <label>
+                  経由地{index + 1}ラベル
+                  <input
+                    name={`waypointLabel-${index}`}
+                    aria-label={`${editor.title}の経由地${index + 1}ラベル`}
+                    defaultValue={label}
+                    placeholder={`例: 経由地${index + 1}`}
+                  />
+                </label>
+                <PointDescriptionField
+                  name={`waypointDescription-${index}`}
+                  label={`経由地${index + 1}の解説`}
+                  ariaLabel={`${editor.title}の経由地${index + 1}の解説`}
+                  defaultValue={editor.waypointDescriptions[index] ?? ""}
                 />
-              </label>
+                <PointImageField
+                  label={`経由地${index + 1}の画像`}
+                  ariaLabel={`${editor.title}の経由地${index + 1}の画像`}
+                  draft={images.waypoints[index]}
+                  onChange={(draft) =>
+                    setImages((current) => ({
+                      ...current,
+                      waypoints: current.waypoints.map((waypoint, at) =>
+                        at === index ? draft : waypoint
+                      ),
+                    }))
+                  }
+                />
+              </Fragment>
             ))
           ) : (
             <p className="point-label-editor-note">
@@ -2777,11 +3055,23 @@ function PointLabelEditorDialog({
             </p>
           )}
 
+          {saveError && (
+            <p className="point-image-error" role="alert">
+              {saveError}
+            </p>
+          )}
           <div className="point-label-editor-actions">
-            <button type="button" className="secondary-button" onClick={onCancel}>
+            <button
+              type="button"
+              className="secondary-button"
+              disabled={saving}
+              onClick={cancel}
+            >
               キャンセル
             </button>
-            <button type="submit">保存</button>
+            <button type="submit" disabled={saving}>
+              {saving ? "保存中…" : "保存"}
+            </button>
           </div>
         </form>
       </section>

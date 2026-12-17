@@ -99,7 +99,7 @@ export function writeCollection<T>(file: string, data: T): void {
   renameSync(temporaryFile, file);
 }
 
-const ID_PATTERN = /^[A-Za-z0-9][\w-]*$/;
+export const ID_PATTERN = /^[A-Za-z0-9][\w-]*$/;
 
 /**
  * JSONファイルをID単位で更新するAPI。

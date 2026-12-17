@@ -27,6 +27,8 @@ export type AppDataExport = {
   items: Record<string, string>;
   /** 以前の書き出しデータには無い */
   routes?: TransferRoute[];
+  /** 解説の画像（idごとのJPEGのdata URL）。以前の書き出しデータには無い */
+  images?: Record<string, string>;
 };
 
 export type ImportAppDataResult = {
@@ -63,7 +65,8 @@ function isTransferRoute(value: unknown): value is TransferRoute {
 
 export function exportAppData(
   storage: Storage,
-  routes: TransferRoute[] = []
+  routes: TransferRoute[] = [],
+  images: Record<string, string> = {}
 ): AppDataExport {
   const items: Record<string, string> = {};
 
@@ -83,6 +86,7 @@ export function exportAppData(
     exportedAt: new Date().toISOString(),
     items,
     ...(routes.length > 0 ? { routes } : {}),
+    ...(Object.keys(images).length > 0 ? { images } : {}),
   };
 }
 
@@ -128,6 +132,7 @@ export function parseAppDataExport(jsonText: string): AppDataExport {
     ...(Array.isArray(parsed.routes)
       ? { routes: parsed.routes.filter(isTransferRoute) }
       : {}),
+    ...(isStringRecord(parsed.images) ? { images: parsed.images } : {}),
   };
 }
 
