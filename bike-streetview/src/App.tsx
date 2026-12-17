@@ -2288,7 +2288,7 @@ export default function App() {
         )}
       </div>
 
-      <div className="route-map-column">
+      <div className="arrival-guide-column">
         {arrivalGuide && (
           <ArrivalGuide
             key={arrivalGuide.id}
@@ -2297,13 +2297,6 @@ export default function App() {
             onClosed={removeClosedGuide}
           />
         )}
-        <MiniRouteMap
-          route={route}
-          currentDistanceM={hud.distanceM}
-          startLabel={routeStartLabel}
-          goalLabel={routeGoalLabel}
-          waypoints={routeWaypoints}
-        />
       </div>
 
       {waypointArrival && (
@@ -2356,25 +2349,35 @@ export default function App() {
         </div>
       )}
 
-      {sensorMode === "virtual" && (
-        <div className="virtual-esp32-panel">
-          <div>
-            <strong>仮想ESP32</strong>
-            <span>目標 {virtualTargetRpm.toFixed(0)} RPM</span>
+      {/* 左下に仮想ESP32とミニマップを縦に並べる。右側は到着時の解説に使う */}
+      <div className="left-bottom-column">
+        {sensorMode === "virtual" && (
+          <div className="virtual-esp32-panel">
+            <div>
+              <strong>仮想ESP32</strong>
+              <span>目標 {virtualTargetRpm.toFixed(0)} RPM</span>
+            </div>
+            <div className="virtual-esp32-actions">
+              <button onClick={() => adjustVirtualRpm(-10)}>-10</button>
+              <button onClick={() => adjustVirtualRpm(10)}>+10</button>
+              <button onClick={stopVirtualPedaling}>停止</button>
+              <button
+                className={virtualConnected ? "danger-button" : ""}
+                onClick={toggleVirtualConnection}
+              >
+                {virtualConnected ? "通信途絶" : "再接続"}
+              </button>
+            </div>
           </div>
-          <div className="virtual-esp32-actions">
-            <button onClick={() => adjustVirtualRpm(-10)}>-10</button>
-            <button onClick={() => adjustVirtualRpm(10)}>+10</button>
-            <button onClick={stopVirtualPedaling}>停止</button>
-            <button
-              className={virtualConnected ? "danger-button" : ""}
-              onClick={toggleVirtualConnection}
-            >
-              {virtualConnected ? "通信途絶" : "再接続"}
-            </button>
-          </div>
-        </div>
-      )}
+        )}
+        <MiniRouteMap
+          route={route}
+          currentDistanceM={hud.distanceM}
+          startLabel={routeStartLabel}
+          goalLabel={routeGoalLabel}
+          waypoints={routeWaypoints}
+        />
+      </div>
 
       <div className="controls">
         <span>↑/↓: 速度 ｜ Space: 停止</span>

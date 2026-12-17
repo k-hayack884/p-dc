@@ -1121,10 +1121,7 @@
 }
 
 .virtual-esp32-panel {
-  position: absolute;
-  left: 12px;
-  bottom: 72px;
-  z-index: 10;
+  align-self: flex-start;
   min-width: 230px;
   padding: 10px 12px;
   border-radius: 10px;
@@ -1162,21 +1159,39 @@
   background: #b91c1c;
 }
 
-/* 到着時の解説とミニマップを縦に並べる。上は右上のルート名を避ける */
-.route-map-column {
+/* 到着時の解説は右側を縦いっぱいに使う。上は右上のルート名を、下は操作バーを避ける */
+.arrival-guide-column {
   position: absolute;
   top: 54px;
   right: 18px;
-  bottom: 122px;
+  bottom: 72px;
   display: flex;
   flex-direction: column;
-  justify-content: flex-end;
+  width: 330px;
+  pointer-events: none;
+}
+
+/* 高さは文の量に合わせ、長いときは列の高さまで伸ばして中を送れるようにする */
+.arrival-guide-column > * {
+  box-sizing: border-box;
+  flex: 0 1 auto;
+  pointer-events: auto;
+}
+
+/* 左下に仮想ESP32とミニマップを縦に並べる。下は操作バーを避ける */
+.left-bottom-column {
+  position: absolute;
+  left: 12px;
+  bottom: 72px;
+  z-index: 10;
+  display: flex;
+  flex-direction: column;
   gap: 12px;
   width: 330px;
   pointer-events: none;
 }
 
-.route-map-column > * {
+.left-bottom-column > * {
   box-sizing: border-box;
   pointer-events: auto;
 }
@@ -1401,8 +1416,11 @@
   z-index: 30;
   display: grid;
   gap: 6px;
-  min-width: min(520px, 76vw);
-  padding: 22px 30px;
+  box-sizing: border-box;
+  /* 右側の解説（幅330px＋余白）に重ならない幅にする。長い名前は折り返す */
+  width: max-content;
+  max-width: max(240px, calc(100vw - 2 * (18px + 330px + 16px)));
+  padding: 20px 28px;
   transform: translate(-50%, -50%);
   border: 1px solid rgba(147, 197, 253, 0.62);
   border-radius: 24px;
@@ -1427,7 +1445,8 @@
 }
 
 .waypoint-arrival-banner strong {
-  font-size: clamp(28px, 5vw, 48px);
+  font-size: clamp(26px, 3.6vw, 44px);
+  overflow-wrap: anywhere;
   line-height: 1.1;
   text-shadow: 0 0 26px rgba(96, 165, 250, 0.58);
 }
@@ -1744,8 +1763,14 @@
     justify-content: flex-start;
   }
 
-  .route-map-column {
+  .arrival-guide-column {
     right: 10px;
+    bottom: 86px;
+    width: min(260px, calc(100vw - 20px));
+  }
+
+  .left-bottom-column {
+    left: 10px;
     bottom: 86px;
     width: min(260px, calc(100vw - 20px));
   }
@@ -1755,7 +1780,7 @@
   }
 
   .waypoint-arrival-banner {
-    min-width: min(360px, 84vw);
+    max-width: 84vw;
     padding: 18px 20px;
   }
 
